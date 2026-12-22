@@ -8,6 +8,7 @@ env/
 
 # Environment
 .env
+.env.example
 
 # Runtime storage (keep folders via .gitkeep)
 storage/data/*

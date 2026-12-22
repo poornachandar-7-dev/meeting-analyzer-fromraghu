@@ -1,13 +1,13 @@
-"""Reusable colorful priority-badged action cards component."""
+"""Reusable light-mode priority-badged action cards component."""
 
 import html
 from typing import Any
 import streamlit as st
 
 _PRIORITY_STYLES = {
-    "high": ("#FB7185", "rgba(244, 63, 94, 0.16)", "rgba(244, 63, 94, 0.45)", "HIGH"),
-    "medium": ("#A78BFA", "rgba(139, 92, 246, 0.18)", "rgba(139, 92, 246, 0.45)", "MEDIUM"),
-    "low": ("#22D3EE", "rgba(6, 182, 212, 0.16)", "rgba(6, 182, 212, 0.42)", "LOW"),
+    "high": ("#BE123C", "#FFE4E6", "#FECDD3", "HIGH"),
+    "medium": ("#5B4BC4", "#F1EEFF", "#DDD6FE", "MEDIUM"),
+    "low": ("#0369A1", "#E0F2FE", "#BAE6FD", "LOW"),
 }
 
 
@@ -25,12 +25,12 @@ def render_actions(actions: list[dict[str, Any]], priority_filter: str = "All") 
         msg_title = (
             f"No {priority_filter} priority action items"
             if priority_filter != "All"
-            else "No action items detected yet"
+            else "No pending action items yet"
         )
         msg_sub = (
-            "Switch the priority filter above to inspect other tasks."
+            "Switch the priority filter to inspect other tasks."
             if priority_filter != "All"
-            else "Tasks, owners, due dates, and quotes will populate here."
+            else "Tasks, owners, due dates, and verbatim quotes appear here once analyzed."
         )
         st.markdown(
             f'<div class="ma-empty">'
@@ -71,7 +71,7 @@ def render_actions(actions: list[dict[str, Any]], priority_filter: str = "All") 
             )
 
         cards.append(
-            f'<div class="ma-action-card ma-reveal-card" style="--card-accent:{fg};">'
+            f'<div class="ma-action-card" style="--card-accent:{fg};">'
             f'<div class="ma-action-top">'
             f'<span class="ma-prio-pill" style="color:{fg};background:{bg};border-color:{border};">{label}</span>'
             f'<span class="ma-owner-chip">'

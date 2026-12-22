@@ -33,7 +33,12 @@ def _get_whisper_model():
         device = os.getenv("WHISPER_DEVICE", "cpu")
         compute_type = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
         print(f"[transcribe] Loading faster-whisper '{model_size}' ({device}/{compute_type})...")
-        _WHISPER_MODEL = WhisperModel(model_size, device=device, compute_type=compute_type)
+        try:
+            _WHISPER_MODEL = WhisperModel(
+                model_size, device=device, compute_type=compute_type, local_files_only=True
+            )
+        except Exception:
+            _WHISPER_MODEL = WhisperModel(model_size, device=device, compute_type=compute_type)
     return _WHISPER_MODEL
 
 

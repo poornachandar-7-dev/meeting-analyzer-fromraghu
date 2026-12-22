@@ -139,6 +139,38 @@ def _process_segment(
     )
 
 
+def process_batch_segments(
+    segments: list[dict[str, str]],
+    prefs: dict[str, Any],
+    store: MeetingStore,
+    llm: LLMClient,
+) -> dict[str, int]:
+    """Store all transcribed segments and run enabled AI agents once on the combined text."""
+    if not segments:
+        return {"transcripts": 0, "facts": 0, "actions": 0, "reminders": 0, "summary": 0}
+
+    if prefs.get("enable_transcript", True):
+        for seg in segments:
+            store.add_transcript(
+                seg["text"],
+                language=seg.get("language", "unknown"),
+                translated_text=seg.get("translated_text", ""),
+            )
+
+    combined_text = "\n".join(
+        (seg.get("translated_text") or seg["text"]).strip()
+        for seg in segments
+        if seg.get("text", "").strip()
+    )
+    if not combined_text:
+        return {"transcripts": len(segments), "facts": 0, "actions": 0, "reminders": 0, "summary": 0}
+
+    # Run enabled agents once over the full uploaded transcript so UI finishes in seconds.
+    batch_prefs = {**prefs, "enable_transcript": False}
+    _process_segment(combined_text, "multi", "", batch_prefs, store, llm)
+    return store.get_counts()
+
+
 def run_live_loop(
     mode: str | None = None,
     use_mock: bool = False,

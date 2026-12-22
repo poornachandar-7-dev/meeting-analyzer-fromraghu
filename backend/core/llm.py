@@ -69,7 +69,7 @@ class LLMClient:
         self.provider = (provider_override or os.getenv("LLM_PROVIDER", "api")).lower()
         self.ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
         self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
-        self.timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "120"))
+        self.timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
         self.api_key = os.getenv("LLM_API_KEY") or os.getenv("GEMINI_API_KEY", "")
         self.api_base_url = os.getenv(
             "LLM_API_BASE_URL",
@@ -178,14 +178,19 @@ class LLMClient:
         if not _is_local_url(self.api_base_url) and not self.api_key:
             raise ValueError("LLM_API_KEY (or GEMINI_API_KEY) must be set for remote API mode.")
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        payload: dict = {
+            "model": self.api_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.2,
+            "max_tokens": int(os.getenv("LLM_MAX_TOKENS", "768")),
+        }
+        if _is_local_url(self.api_base_url):
+            # Disable unbounded <think> loops on local llama-server thinking models so UI stays fast.
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         resp = self._post_with_retry(
             f"{self.api_base_url.rstrip('/')}/chat/completions",
             headers=headers,
-            json_payload={
-                "model": self.api_model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.2,
-            },
+            json_payload=payload,
         )
         return _strip_thinking(resp.json()["choices"][0]["message"]["content"])
 
