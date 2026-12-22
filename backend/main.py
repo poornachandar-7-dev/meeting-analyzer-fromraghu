@@ -205,6 +205,7 @@ def run_live_loop(
     if not ok:
         _record_error(store, "llm-startup", status_msg)
     else:
+        store.clear_llm_errors()
         logger.info("[llm] %s", status_msg)
 
     try:

@@ -287,20 +287,27 @@ def _cached_llm_health(provider: str, base_url: str, model: str) -> tuple[bool, 
     return LLMClient().check_connection()
 
 
-def _render_llm_alerts(check_network: bool = False) -> None:
-    if check_network:
-        if not llm_status.is_configured():
-            st.warning(
-                f"LLM provider `{llm_status.provider}` is not configured. Transcripts still stream, "
-                "or run with `--mock` for offline mock mode."
-            )
-        else:
-            ok, msg = _cached_llm_health(
-                llm_status.provider, llm_status.api_base_url, llm_status.api_model
-            )
-            if not ok:
-                st.warning(msg)
+def _check_llm_banner() -> None:
+    if not llm_status.is_configured():
+        st.warning(
+            f"LLM provider `{llm_status.provider}` is not configured. Transcripts still stream, "
+            "or run with `--mock` for offline mock mode."
+        )
+        return
+    ok, msg = _cached_llm_health(
+        llm_status.provider, llm_status.api_base_url, llm_status.api_model
+    )
+    if not ok:
+        st.warning(msg)
+    else:
+        # Auto-clear stale startup errors once the LLM server is reachable again.
+        for err in store.get_llm_errors(limit=5):
+            if err["agent"] == "llm-startup":
+                store.clear_llm_errors()
+                break
 
+
+def _render_llm_alerts(key_prefix: str = "main") -> None:
     recent_errors = store.get_llm_errors(limit=3)
     if recent_errors:
         err_lines = "\n".join(
@@ -308,6 +315,9 @@ def _render_llm_alerts(check_network: bool = False) -> None:
             for e in recent_errors
         )
         st.error(f"Recent LLM errors:\n{err_lines}")
+        if st.button("Dismiss LLM Errors", key=f"dismiss_errs_{key_prefix}"):
+            store.clear_llm_errors()
+            st.rerun()
 
 
 def _render_speaker_and_priority_charts(
@@ -389,11 +399,11 @@ def _render_dashboard_page(user: dict[str, Any], prefs: dict[str, Any]) -> None:
         unsafe_allow_html=True,
     )
 
-    _render_llm_alerts(check_network=True)
+    _check_llm_banner()
 
     @st.fragment(run_every=3)
     def live_overview() -> None:
-        _render_llm_alerts(check_network=False)
+        _render_llm_alerts("dash")
         counts = store.get_counts()
         actions = store.get_actions()
         facts = store.get_facts(limit=100)
@@ -613,7 +623,7 @@ def _render_new_analysis_page(user: dict[str, Any], prefs: dict[str, Any]) -> No
     latest_rems = store.get_reminders(limit=30)
     if latest_tr or latest_ac or latest_sum:
         st.markdown("<div style='height:0.6rem;'></div>", unsafe_allow_html=True)
-        _render_llm_alerts(check_network=False)
+        _render_llm_alerts("new_analysis")
         out_l, out_r = st.columns([6, 5], gap="large")
         with out_l:
             st.markdown("**Whisper Transcript Output**")
@@ -717,9 +727,11 @@ def _render_meetings_page(user: dict[str, Any], prefs: dict[str, Any]) -> None:
             label_visibility="collapsed",
         )
 
+        _check_llm_banner()
+
         @st.fragment(run_every=3)
         def live_report_view() -> None:
-            _render_llm_alerts(check_network=False)
+            _render_llm_alerts("meetings")
             live_prefs = store.get_preferences(user["id"])
             all_tr = store.get_transcripts(limit=100)
             all_ac = store.get_actions()
@@ -835,11 +847,11 @@ def _render_actions_page(user: dict[str, Any]) -> None:
     )
     active_prio = prio_filter or "All"
 
-    _render_llm_alerts(check_network=True)
+    _check_llm_banner()
 
     @st.fragment(run_every=3)
     def live_actions_card() -> None:
-        _render_llm_alerts(check_network=False)
+        _render_llm_alerts("actions")
         all_actions = store.get_actions()
         filtered = (
             all_actions
