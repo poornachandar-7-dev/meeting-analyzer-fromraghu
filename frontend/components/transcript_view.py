@@ -30,10 +30,10 @@ def speaker_palette(speaker: str) -> tuple[str, str, str]:
 
 
 def _highlight_text(body: str, query: str) -> str:
-    escaped_body = html.escape(body)
+    escaped_body = html.escape(body, quote=True)
     if not query.strip():
         return escaped_body
-    pattern = re.compile(re.escape(html.escape(query.strip())), re.IGNORECASE)
+    pattern = re.compile(re.escape(html.escape(query.strip(), quote=True)), re.IGNORECASE)
     return pattern.sub(lambda m: f'<mark class="ma-mark">{m.group(0)}</mark>', escaped_body)
 
 
@@ -50,17 +50,15 @@ def render_transcript(
             else "Awaiting live audio or multilingual transcript stream"
         )
         msg_sub = (
-            f'No segments match "{html.escape(search_query.strip())}". Clear the filter to view all lines.'
+            f'No segments match "{search_query.strip()}". Clear the filter to view all lines.'
             if search_query.strip()
             else "Start the backend loop or queue transcript lines from the left control rail."
         )
         st.markdown(
-            f"""
-            <div class="ma-empty">
-                <div class="ma-empty-title">{msg_title}</div>
-                <div class="ma-empty-sub">{msg_sub}</div>
-            </div>
-            """,
+            f'<div class="ma-empty">'
+            f'<div class="ma-empty-title">{html.escape(msg_title, quote=True)}</div>'
+            f'<div class="ma-empty-sub">{html.escape(msg_sub, quote=True)}</div>'
+            f'</div>',
             unsafe_allow_html=True,
         )
         return
@@ -81,35 +79,34 @@ def render_transcript(
             initials = "".join(part[0].upper() for part in speaker.split()[:2])[:2] or "S"
             speaker_html = (
                 f'<span class="ma-speaker" style="color:{fg};background:{bg};border-color:{border};">'
-                f'<span class="ma-avatar" style="background:{fg};color:#080B18;">{html.escape(initials)}</span>'
-                f'{html.escape(speaker)}</span>'
+                f'<span class="ma-avatar" style="background:{fg};color:#080B18;">{html.escape(initials, quote=True)}</span>'
+                f'{html.escape(speaker, quote=True)}</span>'
             )
         else:
             body = raw_text
             fg = "#8B5CF6"
             speaker_html = '<span class="ma-speaker ma-speaker-anon">Audio Segment</span>'
 
-        lang_badge = f'<span class="ma-lang-pill">{html.escape(lang)}</span>'
+        lang_badge = f'<span class="ma-lang-pill">{html.escape(lang, quote=True)}</span>'
         tr_block = ""
         if show_translation and translated:
             tr_block = (
                 f'<div class="ma-tr-box">'
-                f'<span class="ma-tr-label">{html.escape(target_language)}</span>'
+                f'<span class="ma-tr-label">{html.escape(target_language, quote=True)}</span>'
                 f'<span>{_highlight_text(translated, search_query)}</span>'
                 f'</div>'
             )
 
+        # Single-line concatenation avoids CommonMark 4-space indented code-block parsing.
         blocks.append(
-            f"""
-            <div class="ma-utterance ma-reveal-card" style="--utt-accent:{fg};">
-                <div class="ma-utterance-meta">
-                    <span class="ma-meta-left">{speaker_html}{lang_badge}</span>
-                    <span class="ma-ts">{html.escape(short_ts)}</span>
-                </div>
-                <div class="ma-utterance-body">{_highlight_text(body, search_query)}</div>
-                {tr_block}
-            </div>
-            """
+            f'<div class="ma-utterance ma-reveal-card" style="--utt-accent:{fg};">'
+            f'<div class="ma-utterance-meta">'
+            f'<span class="ma-meta-left">{speaker_html}{lang_badge}</span>'
+            f'<span class="ma-ts">{html.escape(short_ts, quote=True)}</span>'
+            f'</div>'
+            f'<div class="ma-utterance-body">{_highlight_text(body, search_query)}</div>'
+            f'{tr_block}'
+            f'</div>'
         )
     blocks.append("</div>")
     st.markdown("".join(blocks), unsafe_allow_html=True)

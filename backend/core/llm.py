@@ -1,9 +1,12 @@
-"""Unified LLM client supporting Gemini API, OpenAI-compatible APIs, local Ollama, and mock mode."""
+"""Unified LLM client supporting local Ollama, llama-server/llama-swap, Gemini API, and mock mode."""
 
+from datetime import date
+import json
 import os
 import re
 import time
 from typing import Optional
+from urllib.parse import urlparse
 import requests
 
 _MOCK_TRANSLATIONS = {
@@ -14,29 +17,102 @@ _MOCK_TRANSLATIONS = {
 }
 
 
+_MONTHS = {
+    "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
+    "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
+    "august": 8, "aug": 8, "september": 9, "sep": 9, "sept": 9,
+    "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
+}
+
+
+def _resolve_mock_due(text: str, ref_date_str: str) -> Optional[str]:
+    m = re.search(
+        r"\b(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|"
+        r"august|aug|september|sept|sep|october|oct|november|nov|december|dec)\s+(\d{1,2})\b",
+        text,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    month = _MONTHS[m.group(1).lower()]
+    day = int(m.group(2))
+    try:
+        ref = date.fromisoformat(ref_date_str)
+    except ValueError:
+        ref = date.today()
+    year = ref.year
+    try:
+        candidate = date(year, month, day)
+    except ValueError:
+        return None
+    if candidate < ref:
+        try:
+            candidate = date(year + 1, month, day)
+        except ValueError:
+            return None
+    return candidate.isoformat()
+
+
+def _is_local_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+
+
+def _strip_thinking(text: str) -> str:
+    """Remove optional <think>...</think> reasoning blocks from thinking-model outputs."""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    return cleaned.strip()
+
+
 class LLMClient:
     def __init__(self, provider_override: Optional[str] = None) -> None:
         self.provider = (provider_override or os.getenv("LLM_PROVIDER", "api")).lower()
         self.ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-        self.ollama_model = os.getenv("OLLAMA_MODEL", "llama3.2")
+        self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
+        self.timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "120"))
         self.api_key = os.getenv("LLM_API_KEY") or os.getenv("GEMINI_API_KEY", "")
         self.api_base_url = os.getenv(
             "LLM_API_BASE_URL",
-            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "http://localhost:8081/v1",
         )
-        self.api_model = os.getenv("LLM_API_MODEL", "gemini-2.5-flash")
+        self.api_model = os.getenv("LLM_API_MODEL", "qwen2.5-3b")
 
     def is_configured(self) -> bool:
         """Return True if the selected provider has required credentials/settings."""
         if self.provider in ("ollama", "mock"):
             return True
+        if self.provider in ("api", "local") and _is_local_url(self.api_base_url):
+            return bool(self.api_base_url)
         return bool(self.api_key)
 
-    def generate(self, prompt: str) -> str:
+    def check_connection(self) -> tuple[bool, str]:
+        """Verify local or remote LLM server reachability without mutating state."""
+        if self.provider == "mock":
+            return (True, "Mock LLM active")
+        try:
+            if self.provider == "ollama":
+                resp = requests.get(f"{self.ollama_url.rstrip('/')}/api/tags", timeout=3)
+                resp.raise_for_status()
+                models = [m.get("name", "") for m in resp.json().get("models", [])]
+                if not models:
+                    return (False, f"Ollama is running at {self.ollama_url}, but no models are installed (run `ollama pull {self.ollama_model}`).")
+                if not any(m == self.ollama_model or m.startswith(f"{self.ollama_model}:") for m in models):
+                    return (False, f"Ollama model '{self.ollama_model}' not found. Installed: {', '.join(models)}")
+                return (True, f"Ollama ready ({self.ollama_model})")
+            if self.provider in ("api", "local"):
+                headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+                resp = requests.get(f"{self.api_base_url.rstrip('/')}/models", headers=headers, timeout=3)
+                resp.raise_for_status()
+                return (True, f"API ready ({self.api_model} @ {self.api_base_url})")
+            return (self.is_configured(), "Gemini native configured" if self.is_configured() else "LLM_API_KEY missing")
+        except requests.RequestException as exc:
+            return (False, f"LLM unreachable ({self.provider}): {exc}")
+
+    def generate(self, prompt: str, *, json_mode: bool = False) -> str:
         if self.provider == "mock":
             return self._call_mock(prompt)
         if self.provider == "ollama":
-            return self._call_ollama(prompt)
+            return self._call_ollama(prompt, json_mode=json_mode)
         if self.provider == "gemini":
             return self._call_gemini_native(prompt)
         return self._call_api(prompt)
@@ -67,36 +143,51 @@ class LLMClient:
         retries: int = 2,
     ) -> requests.Response:
         for attempt in range(retries + 1):
-            resp = requests.post(url, headers=headers, json=json_payload, timeout=60)
+            try:
+                resp = requests.post(url, headers=headers, json=json_payload, timeout=self.timeout)
+            except requests.Timeout as exc:
+                raise RuntimeError(f"LLM request timed out after {self.timeout:.0f}s ({url})") from exc
+            except requests.ConnectionError as exc:
+                raise RuntimeError(f"LLM server not reachable at {url}: {exc}") from exc
             if resp.status_code == 429 and attempt < retries:
                 time.sleep(2 * (attempt + 1))
                 continue
-            resp.raise_for_status()
+            if not resp.ok:
+                detail = ""
+                try:
+                    detail = resp.json().get("error", "") or resp.text[:300]
+                except Exception:
+                    detail = resp.text[:300]
+                raise RuntimeError(f"HTTP {resp.status_code} from {url}: {detail}".strip())
             return resp
         return resp  # pragma: no cover
 
-    def _call_ollama(self, prompt: str) -> str:
+    def _call_ollama(self, prompt: str, *, json_mode: bool = False) -> str:
+        payload: dict = {"model": self.ollama_model, "prompt": prompt, "stream": False}
+        if json_mode:
+            payload["format"] = "json"
         resp = self._post_with_retry(
             f"{self.ollama_url.rstrip('/')}/api/generate",
-            json_payload={"model": self.ollama_model, "prompt": prompt, "stream": False},
+            json_payload=payload,
         )
-        return resp.json().get("response", "")
+        return _strip_thinking(resp.json().get("response", ""))
 
     def _call_api(self, prompt: str) -> str:
-        if not self.api_base_url or not self.api_key:
-            raise ValueError(
-                "LLM_API_BASE_URL and LLM_API_KEY (or GEMINI_API_KEY) must be set for API mode."
-            )
+        if not self.api_base_url:
+            raise ValueError("LLM_API_BASE_URL must be set for API mode.")
+        if not _is_local_url(self.api_base_url) and not self.api_key:
+            raise ValueError("LLM_API_KEY (or GEMINI_API_KEY) must be set for remote API mode.")
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         resp = self._post_with_retry(
             f"{self.api_base_url.rstrip('/')}/chat/completions",
-            headers={"Authorization": f"Bearer {self.api_key}"},
+            headers=headers,
             json_payload={
                 "model": self.api_model,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.2,
             },
         )
-        return resp.json()["choices"][0]["message"]["content"]
+        return _strip_thinking(resp.json()["choices"][0]["message"]["content"])
 
     def _call_gemini_native(self, prompt: str) -> str:
         if not self.api_key:
@@ -130,23 +221,52 @@ class LLMClient:
 
     def _call_mock(self, prompt: str) -> str:
         """Deterministic offline fallback for smoke tests and key-free demos."""
-        excerpt = prompt.split("New excerpt:\n")[-1].split("meeting excerpt")[-1].strip()
+        excerpt = (
+            prompt.split("Transcript excerpt:\n")[-1]
+            .split("New excerpt:\n")[-1]
+            .split("meeting excerpt")[-1]
+            .strip()
+        )
         lines = [line.strip() for line in excerpt.splitlines() if line.strip()]
         text = lines[-1] if lines else excerpt
 
         lower_prompt = prompt.lower()
-        if "key facts" in lower_prompt:
+        if "stated dates, times, places" in lower_prompt or "key facts" in lower_prompt:
             if any(k in text.lower() for k in ("decided", "confirmed", "dropped", "launched", "date", "1,400", "420ms", "30 days", "5,000")):
                 return text
             return "NONE"
 
         if "action items" in lower_prompt:
-            speaker_match = re.match(r"^([A-Za-z]+)", text)
-            speaker = speaker_match.group(1) if speaker_match else "Team"
-            if any(k in text.lower() for k in ("i will ", "we will ", "can you", "please ", "fix ", "patch ", "share ", "coordinate", "verify ")):
-                priority = "High" if any(w in text.lower() for w in ("high", "bug", "502", "blocker", "ios")) else "Medium"
-                return f"{text[:110]} | {speaker} | {priority}"
-            return "NONE"
+            date_match = re.search(r"Meeting date \(ISO\):\s*(\d{4}-\d{2}-\d{2})", prompt)
+            ref_date = date_match.group(1) if date_match else date.today().isoformat()
+            if not any(k in text.lower() for k in ("i will ", "we will ", "can you", "please ", "fix ", "patch ", "share ", "coordinate", "verify ")):
+                return "[]"
+            owner: Optional[str] = None
+            speaker_match = re.match(r"^([A-Za-z]+)\s*(?:\([^)]+\))?:", text)
+            direct_match = re.match(r"^([A-Z][a-z]+),\s*(?:please|can you)", text)
+            if direct_match:
+                owner = direct_match.group(1)
+            elif speaker_match and any(k in text.lower() for k in ("i will ", "i'll ")):
+                owner = speaker_match.group(1)
+            elif re.search(r"\b([A-Z][a-z]+),\s*(?:please|can you)", text):
+                owner = re.search(r"\b([A-Z][a-z]+),\s*(?:please|can you)", text).group(1)
+
+            due = _resolve_mock_due(text, ref_date)
+            priority = "High" if any(w in text.lower() for w in ("high", "bug", "502", "blocker", "ios")) else "Medium"
+            task_text = re.sub(r"^(?:[A-Za-z]+\s*(?:\([^)]+\))?:\s*)", "", text)
+            task_text = re.sub(r"^(?:[A-Z][a-z]+,\s*please\s+)", "", task_text)
+            return json.dumps(
+                [
+                    {
+                        "task": task_text.rstrip("."),
+                        "owner": owner,
+                        "due": due,
+                        "place": None,
+                        "priority": priority,
+                        "quote": text,
+                    }
+                ]
+            )
 
         if "reminders" in lower_prompt or "deadlines" in lower_prompt:
             if any(k in text.lower() for k in ("january", "tuesday", "wednesday", "thursday", "friday", "monday", "by ", "am ", "pm ", "48 hours")):

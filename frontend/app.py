@@ -6,6 +6,7 @@ import html
 import os
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 import altair as alt
 import pandas as pd
 import streamlit as st
@@ -21,7 +22,7 @@ from frontend.components.effects import (
 )
 from frontend.components.transcript_view import parse_speaker, render_transcript
 
-load_dotenv(override=True)
+load_dotenv()
 
 st.set_page_config(
     page_title="Meeting Analyzer — Multilingual AI Control Room",
@@ -395,22 +396,20 @@ def _render_auth_gate() -> None:
     with center:
         render_smooth_loader()
         st.markdown(
-            f"""
-            <div class="ma-3d-stage">
-                <div class="ma-hero-panel ma-3d-intro ma-tilt-card">
-                    <div style="display:flex;align-items:center;gap:1rem;">
-                        {orb_3d_html()}
-                        <div>
-                            <div class="ma-kicker">{_SVGS["lock"]} Secure Access · scrypt Auth</div>
-                            <h1 class="ma-title" style="margin-top:0.25rem;">Meeting Analyzer</h1>
-                        </div>
-                    </div>
-                    <div class="ma-hero-sub">
-                        Parallel multilingual capture, live comprehension translation, and selective AI insights.
-                    </div>
-                </div>
-            </div>
-            """,
+            f'<div class="ma-3d-stage">'
+            f'<div class="ma-hero-panel ma-3d-intro ma-tilt-card">'
+            f'<div style="display:flex;align-items:center;gap:1rem;">'
+            f'{orb_3d_html()}'
+            f'<div>'
+            f'<div class="ma-kicker">{_SVGS["lock"]} Secure Access · scrypt Auth</div>'
+            f'<h1 class="ma-title" style="margin-top:0.25rem;">Meeting Analyzer</h1>'
+            f'</div>'
+            f'</div>'
+            f'<div class="ma-hero-sub">'
+            f'Parallel multilingual capture, live comprehension translation, and selective AI insights.'
+            f'</div>'
+            f'</div>'
+            f'</div>',
             unsafe_allow_html=True,
         )
 
@@ -455,22 +454,20 @@ def _render_preferences_screen(user: dict[str, Any]) -> None:
     with center:
         render_smooth_loader()
         st.markdown(
-            f"""
-            <div class="ma-3d-stage">
-                <div class="ma-hero-panel ma-3d-intro ma-tilt-card">
-                    <div style="display:flex;align-items:center;gap:1rem;">
-                        {orb_3d_html()}
-                        <div>
-                            <div class="ma-kicker">{_SVGS["sliders"]} Retrieval Preferences · {html.escape(user["username"])}</div>
-                            <h2 class="ma-title" style="font-size:1.45rem;margin-top:0.2rem;">Choose What to Retrieve</h2>
-                        </div>
-                    </div>
-                    <div class="ma-hero-sub">
-                        Only enabled pipeline agents and caption streams will run in the backend loop.
-                    </div>
-                </div>
-            </div>
-            """,
+            f'<div class="ma-3d-stage">'
+            f'<div class="ma-hero-panel ma-3d-intro ma-tilt-card">'
+            f'<div style="display:flex;align-items:center;gap:1rem;">'
+            f'{orb_3d_html()}'
+            f'<div>'
+            f'<div class="ma-kicker">{_SVGS["sliders"]} Retrieval Preferences · {html.escape(user["username"], quote=True)}</div>'
+            f'<h2 class="ma-title" style="font-size:1.45rem;margin-top:0.2rem;">Choose What to Retrieve</h2>'
+            f'</div>'
+            f'</div>'
+            f'<div class="ma-hero-sub">'
+            f'Only enabled pipeline agents and caption streams will run in the backend loop.'
+            f'</div>'
+            f'</div>'
+            f'</div>',
             unsafe_allow_html=True,
         )
 
@@ -559,21 +556,34 @@ def _render_live_charts(
             )
             if transcripts:
                 speakers = Counter(parse_speaker(t["text"])[0] for t in transcripts)
-                df_sp = pd.DataFrame([{"Speaker": k, "Turns": v} for k, v in speakers.most_common(6)])
+                df_sp = pd.DataFrame([{"Speaker": k, "Turns": v} for k, v in speakers.most_common()])
+                chart_height = max(150, len(df_sp) * 32 + 28)
+                max_turns = max(int(df_sp["Turns"].max()), 1)
+                palette = ["#8B5CF6", "#3B82F6", "#06B6D4", "#EC4899", "#34D399", "#A78BFA", "#38BDF8", "#F472B6"]
+                base_sp = alt.Chart(df_sp).encode(
+                    x=alt.X(
+                        "Turns:Q",
+                        title=None,
+                        scale=alt.Scale(domain=[0, max_turns + max(1, max_turns * 0.25)]),
+                        axis=alt.Axis(tickMinStep=1, labelColor="#94A3B8", gridColor="rgba(139,92,246,0.14)"),
+                    ),
+                    y=alt.Y(
+                        "Speaker:N",
+                        sort="-x",
+                        title=None,
+                        axis=alt.Axis(labelColor="#E2E8F0", labelLimit=220, labelOverlap=False),
+                    ),
+                    tooltip=["Speaker", "Turns"],
+                )
+                bars_sp = base_sp.mark_bar(cornerRadiusTopRight=6, cornerRadiusBottomRight=6, size=22).encode(
+                    color=alt.Color("Speaker:N", legend=None, scale=alt.Scale(range=palette)),
+                )
+                labels_sp = base_sp.mark_text(
+                    align="left", baseline="middle", dx=6, fontSize=12, fontWeight="bold", color="#F8FAFC"
+                ).encode(text="Turns:Q")
                 chart_sp = (
-                    alt.Chart(df_sp)
-                    .mark_bar(cornerRadiusTopRight=6, cornerRadiusBottomRight=6, size=22)
-                    .encode(
-                        x=alt.X("Turns:Q", title=None, axis=alt.Axis(tickMinStep=1, labelColor="#94A3B8", gridColor="rgba(139,92,246,0.14)")),
-                        y=alt.Y("Speaker:N", sort="-x", title=None, axis=alt.Axis(labelColor="#E2E8F0", labelLimit=130)),
-                        color=alt.Color(
-                            "Speaker:N",
-                            legend=None,
-                            scale=alt.Scale(range=["#8B5CF6", "#3B82F6", "#06B6D4", "#EC4899", "#34D399", "#A78BFA"]),
-                        ),
-                        tooltip=["Speaker", "Turns"],
-                    )
-                    .properties(height=150, background="transparent")
+                    (bars_sp + labels_sp)
+                    .properties(height=chart_height, background="transparent")
                     .configure_view(strokeWidth=0)
                 )
                 st.altair_chart(chart_sp, width="stretch")
@@ -627,34 +637,36 @@ def _render_dashboard(user: dict[str, Any]) -> None:
 
     render_smooth_loader()
     st.markdown(
-        f"""
-        <div class="ma-3d-stage">
-            <div class="ma-masthead ma-3d-intro ma-tilt-card">
-                <div style="display:flex;align-items:center;gap:1rem;">
-                    {orb_3d_html()}
-                    <div class="ma-brand">
-                        <div class="ma-kicker"><span class="ma-dot"></span> Parallel Multilingual AI Pipeline</div>
-                        <h1 class="ma-title">Meeting Analyzer</h1>
-                    </div>
-                </div>
-                <div class="ma-telemetry">
-                    <span class="ma-pill">USER <strong>{html.escape(user["username"])}</strong></span>
-                    <span class="ma-pill">SOURCE <strong>{html.escape(source.upper())}</strong></span>
-                    <span class="ma-pill">TARGET <strong>{html.escape(target_lang)}</strong></span>
-                    <span class="ma-pill">MODEL <strong>{html.escape(active_model)}</strong></span>
-                    <span class="ma-pill">SYNC <strong>2s</strong></span>
-                </div>
-            </div>
-        </div>
-        """,
+        f'<div class="ma-3d-stage">'
+        f'<div class="ma-masthead ma-3d-intro ma-tilt-card">'
+        f'<div style="display:flex;align-items:center;gap:1rem;">'
+        f'{orb_3d_html()}'
+        f'<div class="ma-brand">'
+        f'<div class="ma-kicker"><span class="ma-dot"></span> Parallel Multilingual AI Pipeline</div>'
+        f'<h1 class="ma-title">Meeting Analyzer</h1>'
+        f'</div>'
+        f'</div>'
+        f'<div class="ma-telemetry">'
+        f'<span class="ma-pill">USER <strong>{html.escape(user["username"], quote=True)}</strong></span>'
+        f'<span class="ma-pill">SOURCE <strong>{html.escape(source.upper(), quote=True)}</strong></span>'
+        f'<span class="ma-pill">TARGET <strong>{html.escape(target_lang, quote=True)}</strong></span>'
+        f'<span class="ma-pill">MODEL <strong>{html.escape(active_model, quote=True)}</strong></span>'
+        f'<span class="ma-pill">SYNC <strong>2s</strong></span>'
+        f'</div>'
+        f'</div>'
+        f'</div>',
         unsafe_allow_html=True,
     )
 
     if not llm_status.is_configured():
         st.warning(
-            "LLM_API_KEY is not set in `.env`. Transcripts still stream, "
-            "or launch with `run_app.ps1 -Mock` to test selective extraction and translation offline."
+            f"LLM provider `{llm_status.provider}` is not configured. Transcripts still stream, "
+            "or launch with `run_app.ps1 -Mock` for offline mock mode."
         )
+    else:
+        llm_ok, llm_msg = llm_status.check_connection()
+        if not llm_ok:
+            st.warning(llm_msg)
 
     # Persistent filter bar outside the 2-second fragment
     f_col1, f_col2 = st.columns([3, 2], gap="medium")
@@ -679,42 +691,45 @@ def _render_dashboard(user: dict[str, Any]) -> None:
     def live_dashboard() -> None:
         live_prefs = store.get_preferences(user["id"])
         counts = store.get_counts()
+        recent_errors = store.get_llm_errors(limit=3)
+        if recent_errors:
+            err_lines = "\n".join(
+                f"- **[{e['timestamp']}] {e['agent']}**: {e['message']}"
+                for e in recent_errors
+            )
+            st.error(f"Recent LLM errors:\n{err_lines}")
 
         def _val(key: str, pref_key: str) -> str:
             return str(counts[key]) if live_prefs.get(pref_key, True) else "OFF"
 
         st.markdown(
-            f"""
-            <div class="ma-kpi-grid">
-                <div class="ma-kpi" style="--kpi-grad:linear-gradient(90deg,#3B82F6,#06B6D4);--kpi-bg:rgba(59,130,246,0.11);--kpi-border:rgba(59,130,246,0.34);">
-                    <div class="ma-kpi-label">Live Captions</div>
-                    <div class="ma-kpi-val">{_val("transcripts", "enable_transcript")}</div>
-                </div>
-                <div class="ma-kpi" style="--kpi-grad:linear-gradient(90deg,#06B6D4,#10B981);--kpi-bg:rgba(6,182,212,0.11);--kpi-border:rgba(6,182,212,0.34);">
-                    <div class="ma-kpi-label">Key Facts</div>
-                    <div class="ma-kpi-val">{_val("facts", "enable_facts")}</div>
-                </div>
-                <div class="ma-kpi" style="--kpi-grad:linear-gradient(90deg,#8B5CF6,#3B82F6);--kpi-bg:rgba(139,92,246,0.13);--kpi-border:rgba(139,92,246,0.38);">
-                    <div class="ma-kpi-label">Action Items</div>
-                    <div class="ma-kpi-val">{_val("actions", "enable_actions")}</div>
-                </div>
-                <div class="ma-kpi" style="--kpi-grad:linear-gradient(90deg,#EC4899,#F59E0B);--kpi-bg:rgba(236,72,153,0.11);--kpi-border:rgba(236,72,153,0.34);">
-                    <div class="ma-kpi-label">Reminders</div>
-                    <div class="ma-kpi-val">{_val("reminders", "enable_reminders")}</div>
-                </div>
-                <div class="ma-kpi" style="--kpi-grad:linear-gradient(90deg,#6366F1,#A855F7);--kpi-bg:rgba(99,102,241,0.11);--kpi-border:rgba(99,102,241,0.32);">
-                    <div class="ma-kpi-label">Queued Inputs</div>
-                    <div class="ma-kpi-val">{counts["pending"]}</div>
-                </div>
-            </div>
-            """,
+            f'<div class="ma-kpi-grid">'
+            f'<div class="ma-kpi" style="--kpi-grad:linear-gradient(90deg,#3B82F6,#06B6D4);--kpi-bg:rgba(59,130,246,0.11);--kpi-border:rgba(59,130,246,0.34);">'
+            f'<div class="ma-kpi-label">Live Captions</div>'
+            f'<div class="ma-kpi-val">{_val("transcripts", "enable_transcript")}</div>'
+            f'</div>'
+            f'<div class="ma-kpi" style="--kpi-grad:linear-gradient(90deg,#06B6D4,#10B981);--kpi-bg:rgba(6,182,212,0.11);--kpi-border:rgba(6,182,212,0.34);">'
+            f'<div class="ma-kpi-label">Key Facts</div>'
+            f'<div class="ma-kpi-val">{_val("facts", "enable_facts")}</div>'
+            f'</div>'
+            f'<div class="ma-kpi" style="--kpi-grad:linear-gradient(90deg,#8B5CF6,#3B82F6);--kpi-bg:rgba(139,92,246,0.13);--kpi-border:rgba(139,92,246,0.38);">'
+            f'<div class="ma-kpi-label">Action Items</div>'
+            f'<div class="ma-kpi-val">{_val("actions", "enable_actions")}</div>'
+            f'</div>'
+            f'<div class="ma-kpi" style="--kpi-grad:linear-gradient(90deg,#EC4899,#F59E0B);--kpi-bg:rgba(236,72,153,0.11);--kpi-border:rgba(236,72,153,0.34);">'
+            f'<div class="ma-kpi-label">Reminders</div>'
+            f'<div class="ma-kpi-val">{_val("reminders", "enable_reminders")}</div>'
+            f'</div>'
+            f'<div class="ma-kpi" style="--kpi-grad:linear-gradient(90deg,#6366F1,#A855F7);--kpi-bg:rgba(99,102,241,0.11);--kpi-border:rgba(99,102,241,0.32);">'
+            f'<div class="ma-kpi-label">Queued Inputs</div>'
+            f'<div class="ma-kpi-val">{counts["pending"]}</div>'
+            f'</div>'
+            f'</div>',
             unsafe_allow_html=True,
         )
 
         all_transcripts = store.get_transcripts(limit=100)
         all_actions = store.get_actions()
-
-        _render_live_charts(all_transcripts, all_actions, live_prefs)
 
         active_query = st.session_state.get("transcript_search", "").strip()
         filtered_transcripts = (
@@ -735,7 +750,8 @@ def _render_dashboard(user: dict[str, Any]) -> None:
             else [a for a in all_actions if normalize_priority(a.get("priority", "Medium")) == active_prio.lower()]
         )
 
-        col1, col2 = st.columns([7, 5], gap="large")
+        # Primary above-the-fold view: Action Items & Live Transcript immediately visible without scrolling
+        col1, col2 = st.columns([6, 6], gap="large")
 
         with col1:
             if live_prefs.get("enable_transcript", True):
@@ -745,7 +761,7 @@ def _render_dashboard(user: dict[str, Any]) -> None:
                     else f"{len(all_transcripts)} segments"
                 )
                 _section_header("Live Embedded Transcript", badge_tr, "mic", "#38BDF8", "rgba(56,189,248,0.16)", "rgba(56,189,248,0.35)")
-                with st.container(height=400, border=False):
+                with st.container(height=360, border=False):
                     render_transcript(
                         filtered_transcripts,
                         search_query=active_query,
@@ -763,13 +779,28 @@ def _render_dashboard(user: dict[str, Any]) -> None:
                         unsafe_allow_html=True,
                     )
                 else:
-                    fact_html = "".join(
-                        f'<div class="ma-list-item ma-list-item--fact ma-reveal-card">{html.escape(str(item["fact"]))}</div>'
-                        for item in facts
-                    )
-                    st.markdown(f'<div class="ma-list">{fact_html}</div>', unsafe_allow_html=True)
+                    fact_cards = []
+                    for item in facts:
+                        raw_fact = str(item["fact"])
+                        badge = ""
+                        body_text = raw_fact
+                        for prefix, color in (("Date:", "#38BDF8"), ("Time:", "#A78BFA"), ("Place:", "#34D399")):
+                            if raw_fact.startswith(prefix):
+                                badge = f'<span class="ma-lang-pill" style="color:{color};border-color:{color}66;margin-right:0.45rem;">{prefix[:-1].upper()}</span>'
+                                body_text = raw_fact[len(prefix):].strip()
+                                break
+                        fact_cards.append(
+                            f'<div class="ma-list-item ma-list-item--fact ma-reveal-card">{badge}{html.escape(body_text, quote=True)}</div>'
+                        )
+                    st.markdown(f'<div class="ma-list">{"".join(fact_cards)}</div>', unsafe_allow_html=True)
 
         with col2:
+            if live_prefs.get("enable_actions", True):
+                badge_ac = f"{len(filtered_actions)} {active_prio.lower()}" if active_prio != "All" else f"{len(all_actions)} open"
+                _section_header("Action Items", badge_ac, "check", "#A78BFA", "rgba(139,92,246,0.18)", "rgba(139,92,246,0.38)")
+                with st.container(height=360, border=False):
+                    render_actions(filtered_actions, priority_filter=active_prio)
+
             if live_prefs.get("enable_summary", True):
                 summary = store.get_latest_summary()
                 _section_header("Rolling AI Summary", "auto-updated", "spark", "#C4B5FD", "rgba(139,92,246,0.20)", "rgba(139,92,246,0.40)")
@@ -781,11 +812,6 @@ def _render_dashboard(user: dict[str, Any]) -> None:
                         '<div class="ma-empty-sub">The rolling executive summary updates after each processed segment.</div></div>',
                         unsafe_allow_html=True,
                     )
-
-            if live_prefs.get("enable_actions", True):
-                badge_ac = f"{len(filtered_actions)} {active_prio.lower()}" if active_prio != "All" else f"{len(all_actions)} open"
-                _section_header("Action Items", badge_ac, "check", "#A78BFA", "rgba(139,92,246,0.18)", "rgba(139,92,246,0.38)")
-                render_actions(filtered_actions, priority_filter=active_prio)
 
             if live_prefs.get("enable_reminders", True):
                 reminders = store.get_reminders(limit=50)
@@ -802,6 +828,8 @@ def _render_dashboard(user: dict[str, Any]) -> None:
                         for item in reminders
                     )
                     st.markdown(f'<div class="ma-list">{rem_html}</div>', unsafe_allow_html=True)
+
+        _render_live_charts(all_transcripts, all_actions, live_prefs)
 
     live_dashboard()
 
@@ -834,30 +862,70 @@ def _render_dashboard(user: dict[str, Any]) -> None:
                     store.enqueue_input(ln)
                 st.success(f"Queued {len(lines)} chunk(s).")
 
-        uploaded_file = st.file_uploader("Upload .txt transcript", type=["txt"])
+        uploaded_file = st.file_uploader(
+            "Upload transcript (.txt) or audio (.wav, .mp3)",
+            type=["txt", "wav", "mp3"],
+        )
         if uploaded_file is not None:
-            if st.button("Stream Uploaded Transcript", width="stretch"):
-                content = uploaded_file.getvalue().decode("utf-8", errors="ignore")
-                lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
-                for ln in lines:
-                    store.enqueue_input(ln)
-                st.success(f"Queued {len(lines)} line(s).")
+            suffix = Path(uploaded_file.name).suffix.lower()
+            if suffix in (".wav", ".mp3"):
+                if st.button("Transcribe & Analyze Audio", width="stretch"):
+                    upload_dir = Path("storage/data/uploads")
+                    upload_dir.mkdir(parents=True, exist_ok=True)
+                    safe_name = f"{uuid4().hex[:8]}_{Path(uploaded_file.name).name}"
+                    dest = upload_dir / safe_name
+                    dest.write_bytes(uploaded_file.getvalue())
+                    store.enqueue_input(f"__AUDIO_FILE__:{dest}")
+                    st.success(f"Queued {uploaded_file.name} for transcription & analysis.")
+            else:
+                if st.button("Stream Uploaded Transcript", width="stretch"):
+                    content = uploaded_file.getvalue().decode("utf-8", errors="ignore")
+                    lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+                    for ln in lines:
+                        store.enqueue_input(ln)
+                    st.success(f"Queued {len(lines)} line(s).")
 
         col_a, col_b = st.columns(2)
         with col_a:
             if st.button("Replay Sample", width="stretch"):
-                store.clear_meeting_data(include_pending=True)
-                if demo_path.exists():
-                    lines = [ln.strip() for ln in demo_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                    for ln in lines:
-                        store.enqueue_input(ln)
-                    st.success(f"Queued {len(lines)} chunks.")
-                else:
-                    st.error(f"Missing sample file: {demo_path}")
+                st.session_state["confirm_db_action"] = "replay"
         with col_b:
             if st.button("Reset DB", width="stretch"):
-                store.clear_meeting_data(include_pending=True)
-                st.success("Cleared.")
+                st.session_state["confirm_db_action"] = "reset"
+
+        pending_confirm = st.session_state.get("confirm_db_action")
+        if pending_confirm:
+            label_msg = (
+                "Clear existing data and replay sample transcript?"
+                if pending_confirm == "replay"
+                else "Erase all transcripts, facts, actions, reminders, and summaries?"
+            )
+            st.warning(label_msg)
+            c_yes, c_no = st.columns(2)
+            with c_yes:
+                if st.button("Confirm", key="confirm_db_yes", width="stretch", type="primary"):
+                    store.clear_meeting_data(include_pending=True)
+                    if pending_confirm == "replay":
+                        if demo_path.exists():
+                            lines = [ln.strip() for ln in demo_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                            for ln in lines:
+                                store.enqueue_input(ln)
+                            st.success(f"Queued {len(lines)} chunks.")
+                        else:
+                            st.error(f"Missing sample file: {demo_path}")
+                    else:
+                        st.success("Database cleared.")
+                    st.session_state.pop("confirm_db_action", None)
+                    st.rerun()
+            with c_no:
+                if st.button("Cancel", key="confirm_db_no", width="stretch"):
+                    st.session_state.pop("confirm_db_action", None)
+                    st.rerun()
+
+        if store.get_llm_errors(limit=1):
+            if st.button("Clear LLM Errors", width="stretch"):
+                store.clear_llm_errors()
+                st.success("Cleared LLM error log.")
 
         st.divider()
         st.subheader("Exports")
@@ -878,6 +946,25 @@ def _render_dashboard(user: dict[str, Any]) -> None:
             data=report_md,
             file_name="meeting_report.md",
             mime="text/markdown",
+            width="stretch",
+        )
+
+        ics_text, ics_count = store.build_ics_calendar()
+        if st.button(f"Export Tasks (.ics) [{ics_count}]", width="stretch"):
+            if ics_count == 0:
+                st.info("No action items with a due date to export yet.")
+            else:
+                export_dir.mkdir(parents=True, exist_ok=True)
+                ics_file = export_dir / "meeting_tasks.ics"
+                ics_file.write_text(ics_text, encoding="utf-8", newline="")
+                st.success(f"Exported {ics_count} dated task(s) to {ics_file}")
+
+        st.download_button(
+            "Download Calendar (.ics)",
+            data=ics_text,
+            file_name="meeting_tasks.ics",
+            mime="text/calendar",
+            disabled=(ics_count == 0),
             width="stretch",
         )
 

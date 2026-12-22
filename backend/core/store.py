@@ -107,8 +107,11 @@ class MeetingStore:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     timestamp TEXT NOT NULL,
                     task TEXT NOT NULL,
-                    owner TEXT NOT NULL,
-                    priority TEXT NOT NULL
+                    owner TEXT,
+                    due TEXT,
+                    place TEXT,
+                    priority TEXT NOT NULL DEFAULT 'Medium',
+                    quote TEXT
                 );
                 CREATE TABLE IF NOT EXISTS reminders (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -126,6 +129,12 @@ class MeetingStore:
                     text TEXT NOT NULL,
                     processed INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS llm_errors (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    message TEXT NOT NULL
+                );
                 """
             )
             cols = {
@@ -140,6 +149,32 @@ class MeetingStore:
                 conn.execute(
                     "ALTER TABLE transcripts ADD COLUMN translated_text TEXT NOT NULL DEFAULT ''"
                 )
+
+            action_info = conn.execute("PRAGMA table_info(actions)").fetchall()
+            action_cols = {row["name"]: row for row in action_info}
+            if action_cols.get("owner") and action_cols["owner"]["notnull"] == 1:
+                conn.executescript(
+                    """
+                    CREATE TABLE actions_migrated (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        timestamp TEXT NOT NULL,
+                        task TEXT NOT NULL,
+                        owner TEXT,
+                        due TEXT,
+                        place TEXT,
+                        priority TEXT NOT NULL DEFAULT 'Medium',
+                        quote TEXT
+                    );
+                    INSERT INTO actions_migrated (id, timestamp, task, owner, priority)
+                    SELECT id, timestamp, task, NULLIF(owner, 'Unassigned'), priority FROM actions;
+                    DROP TABLE actions;
+                    ALTER TABLE actions_migrated RENAME TO actions;
+                    """
+                )
+            else:
+                for col_name in ("due", "place", "quote"):
+                    if col_name not in action_cols:
+                        conn.execute(f"ALTER TABLE actions ADD COLUMN {col_name} TEXT")
 
     @staticmethod
     def _now() -> str:
@@ -296,22 +331,45 @@ class MeetingStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def add_action(self, action: dict[str, str]) -> None:
+    def add_action(self, action: dict[str, Optional[str]]) -> bool:
+        """Insert action if an identical (task, owner, due) does not already exist."""
+        task = (action.get("task") or "").strip()
+        if not task:
+            return False
+        owner = action.get("owner")
+        due = action.get("due")
         with self._connect() as conn:
+            dup = conn.execute(
+                """
+                SELECT 1 FROM actions
+                WHERE lower(trim(task)) = lower(?)
+                  AND lower(coalesce(owner, '')) = lower(coalesce(?, ''))
+                  AND coalesce(due, '') = coalesce(?, '')
+                LIMIT 1
+                """,
+                (task, owner, due),
+            ).fetchone()
+            if dup:
+                return False
             conn.execute(
-                "INSERT INTO actions (timestamp, task, owner, priority) VALUES (?, ?, ?, ?)",
+                "INSERT INTO actions (timestamp, task, owner, due, place, priority, quote) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     self._now(),
-                    action.get("task", ""),
-                    action.get("owner", "Unassigned"),
-                    action.get("priority", "Medium"),
+                    task,
+                    owner,
+                    due,
+                    action.get("place"),
+                    action.get("priority") or "Medium",
+                    action.get("quote"),
                 ),
             )
+            return True
 
     def get_actions(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT task, owner, priority, timestamp FROM actions ORDER BY id DESC"
+                "SELECT task, owner, due, place, priority, quote, timestamp FROM actions ORDER BY id DESC"
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -374,6 +432,25 @@ class MeetingStore:
             ).fetchone()
         return int(row["cnt"]) if row else 0
 
+    def add_llm_error(self, agent: str, message: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO llm_errors (timestamp, agent, message) VALUES (?, ?, ?)",
+                (self._now(), agent, message.strip()[:600]),
+            )
+
+    def get_llm_errors(self, limit: int = 5) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, timestamp, agent, message FROM llm_errors ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def clear_llm_errors(self) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM llm_errors;")
+
     def clear_meeting_data(self, include_pending: bool = True) -> None:
         with self._connect() as conn:
             conn.executescript(
@@ -383,6 +460,7 @@ class MeetingStore:
                 DELETE FROM actions;
                 DELETE FROM reminders;
                 DELETE FROM summaries;
+                DELETE FROM llm_errors;
                 """
             )
             if include_pending:
@@ -420,9 +498,14 @@ class MeetingStore:
             lines.append("## Action Items")
             if actions:
                 for a in actions:
+                    owner = a.get("owner") or "Unstated"
+                    due = a.get("due") or "Unstated"
+                    place = a.get("place") or "Unstated"
                     lines.append(
-                        f"- [ ] **{a['task']}** (Owner: {a['owner']}, Priority: {a['priority']})"
+                        f"- [ ] **{a['task']}** (Owner: {owner}, Due: {due}, Place: {place}, Priority: {a['priority']})"
                     )
+                    if a.get("quote"):
+                        lines.append(f"  - *Quote:* \"{a['quote']}\"")
             else:
                 lines.append("- None")
             lines.append("")
@@ -450,3 +533,8 @@ class MeetingStore:
                 lines.append("- None")
 
         return "\n".join(lines) + "\n"
+
+    def build_ics_calendar(self) -> tuple[str, int]:
+        from backend.agents.reminders import build_ics_calendar
+
+        return build_ics_calendar(self.get_actions())

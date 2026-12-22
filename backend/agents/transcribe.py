@@ -1,6 +1,7 @@
 """Multilingual speech-to-text transcription and translation agent."""
 
 import os
+from pathlib import Path
 import re
 from typing import Optional
 import numpy as np
@@ -57,6 +58,7 @@ def translate_segment(
     source_language: str,
     target_language: str,
     llm: Optional[LLMClient],
+    on_error: Optional[callable] = None,
 ) -> str:
     if not text.strip() or not needs_translation(source_language, target_language):
         return ""
@@ -72,7 +74,10 @@ def translate_segment(
             return ""
         return translated
     except Exception as exc:
-        print(f"[translate error] {exc}")
+        msg = f"Translation failed ({source_language}->{target_language}): {exc}"
+        print(f"[translate error] {msg}")
+        if on_error:
+            on_error("translate", msg)
         return ""
 
 
@@ -110,3 +115,65 @@ def transcribe_chunk(
         "language": detected_lang,
         "translated_text": translated_text,
     }
+
+
+def load_audio_file(file_path: str | Path, sample_rate: int = 16000) -> np.ndarray:
+    """Decode .wav or .mp3 audio into a 16kHz mono float32 NumPy array via PyAV."""
+    import av
+
+    resampler = av.AudioResampler(format="flt", layout="mono", rate=sample_rate)
+    chunks: list[np.ndarray] = []
+    with av.open(str(file_path), mode="r") as container:
+        for frame in container.decode(audio=0):
+            for out_frame in resampler.resample(frame):
+                chunks.append(out_frame.to_ndarray().reshape(-1))
+        for out_frame in resampler.resample(None):
+            chunks.append(out_frame.to_ndarray().reshape(-1))
+    if not chunks:
+        return np.array([], dtype=np.float32)
+    return np.concatenate(chunks).astype(np.float32, copy=False)
+
+
+def transcribe_audio_file(
+    file_path: str | Path,
+    *,
+    translate: bool = False,
+    target_language: str = "English",
+    llm: Optional[LLMClient] = None,
+    on_error: Optional[callable] = None,
+) -> list[dict[str, str]]:
+    """Transcribe a .wav or .mp3 file segment-by-segment using faster-whisper."""
+    target = Path(file_path)
+    if not target.exists():
+        raise FileNotFoundError(f"Audio file not found: {target}")
+
+    audio_array = load_audio_file(target, sample_rate=16000)
+    if len(audio_array) == 0:
+        return []
+
+    model = _get_whisper_model()
+    segments, info = model.transcribe(audio_array, language=None, vad_filter=True)
+    detected_lang = getattr(info, "language", "unknown") or "unknown"
+
+    results: list[dict[str, str]] = []
+    for seg in segments:
+        text = seg.text.strip()
+        if not text:
+            continue
+        translated_text = ""
+        if translate and needs_translation(detected_lang, target_language):
+            translated_text = translate_segment(
+                text,
+                detected_lang,
+                target_language,
+                llm,
+                on_error=on_error,
+            )
+        results.append(
+            {
+                "text": text,
+                "language": detected_lang,
+                "translated_text": translated_text,
+            }
+        )
+    return results
