@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Environment
+.env
+
+# Runtime storage (keep folders via .gitkeep)
+storage/data/*
+!storage/data/.gitkeep
+storage/exports/*
+!storage/exports/.gitkeep
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
