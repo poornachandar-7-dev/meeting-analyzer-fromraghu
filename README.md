@@ -27,11 +27,20 @@ Both the backend loop and Streamlit frontend share state through the SQLite data
    ```bash
    cp .env.example .env
    ```
-   Set your LLM provider settings (e.g., local Ollama URL/model or API key) and database path in `.env`.
+   By default `.env` is configured for **Demo Simulated Live Mode** (`INPUT_MODE=demo`) and the **Gemini API** (`LLM_PROVIDER=api`, `LLM_API_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai`, `LLM_API_MODEL=gemini-2.5-flash`). Paste your Gemini API key into `LLM_API_KEY=` in `.env` (or switch `LLM_PROVIDER` to `gemini`, `ollama`, or `mock`).
 
 ## Running the App
 
-Run both processes from the **project root** (`meeting-analyzer/`) in two separate terminals:
+**One-Command Launcher (Windows PowerShell)**
+```powershell
+.\run_app.ps1 -Reset
+# Offline test without an API key:
+.\run_app.ps1 -Mock -Reset
+# Live system loopback audio (Zoom / Meet / Teams):
+.\run_app.ps1 -Mode loopback
+```
+
+Or run both processes manually from the **project root** in two separate terminals:
 
 **1. Start the Backend (Live Loop)**
 ```bash

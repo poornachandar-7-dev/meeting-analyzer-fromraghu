@@ -1,0 +1,10 @@
+Maya (PM): Welcome everyone to the Q1 Launch Readiness Sync. Let's review our checkout v2 release timeline and open blockers. Our target production launch date is January 15, and we have 1,400 beta merchants currently enabled.
+Alex (Backend): API latency on the payment intent endpoint dropped from 420ms to 145ms after we added Redis caching yesterday. However, we still have a webhook retry bug when Stripe returns a 502.
+Priya (Frontend): The new checkout UI passed all Playwright regression tests on desktop, though mobile Safari still has a sticky footer overlap on iOS 17.
+Maya (PM): Good catch, Priya. Let's make that a high priority fix before launch. Priya, can you patch the iOS 17 sticky footer CSS by Wednesday, January 7?
+Priya (Frontend): Yes, I'll take that and verify it on BrowserStack by January 7 at 3 PM.
+Alex (Backend): I will fix the Stripe 502 webhook exponential backoff and add unit tests by Thursday, January 8. Also, we decided to keep the legacy v1 checkout route active for 30 days post-launch as a rollback safety net.
+Jordan (QA): Reminder that our load test window with 5,000 simulated concurrent checkouts is scheduled for Friday, January 9 at 10:00 AM EST. We need staging database snapshots refreshed before then.
+Maya (PM): Jordan, please coordinate the staging snapshot refresh with DevOps and publish the load test checklist by tomorrow, Tuesday at noon.
+Jordan (QA): Will do. Also, legal confirmed that the updated privacy banner must go live at least 48 hours before the January 15 launch, so by January 13.
+Maya (PM): Let's wrap up with one final check: Alex, can you share the final API error-budget dashboard link in Slack by Monday morning? We will reconvene on Friday at 2 PM to review load test results.

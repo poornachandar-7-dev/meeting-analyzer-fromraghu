@@ -1,0 +1,7 @@
+[en] Maya (PM): Welcome to our global Q1 launch sync. Target production launch is January 15 with 1,400 beta merchants live.
+[es] Carlos (Madrid): El servicio de pagos bajó de 420ms a 145ms con Redis, pero todavía tenemos un error 502 en el webhook de Stripe.
+[en] Priya (Frontend): Mobile Safari on iOS 17 still has a sticky footer overlap. Priya, let's make that a high priority fix by Wednesday, January 7.
+[fr] Claire (Paris): D'accord, je vais vérifier les tests de régression européens et partager le rapport final avant jeudi 8 janvier.
+[ja] Kenji (Tokyo): 負荷テストは1月9日午前10時ESTに5,000同時接続で予定しています。ステージングDBの更新が必要です。
+[hi] Rohan (Bengaluru): लीगल टीम ने पुष्टि की है कि नया प्राइवेसी बैनर 13 जनवरी तक लाइव होना ज़रूरी है, यानी लॉन्च से 48 घंटे पहले।
+[en] Maya (PM): Thanks everyone. Carlos, please fix the Stripe 502 retry backoff by January 8, and we will reconvene Friday at 2 PM to review load test results.
