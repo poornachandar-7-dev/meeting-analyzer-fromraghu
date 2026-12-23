@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -14,6 +15,7 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
     "target_language": os.getenv("TARGET_LANGUAGE", "English"),
     "enable_summary": True,
     "enable_facts": True,
+    "enable_decisions": True,
     "enable_actions": True,
     "enable_reminders": True,
     "audio_source": os.getenv("INPUT_MODE", "demo").lower(),
@@ -82,6 +84,7 @@ class MeetingStore:
                     target_language TEXT NOT NULL DEFAULT 'English',
                     enable_summary INTEGER NOT NULL DEFAULT 1,
                     enable_facts INTEGER NOT NULL DEFAULT 1,
+                    enable_decisions INTEGER NOT NULL DEFAULT 1,
                     enable_actions INTEGER NOT NULL DEFAULT 1,
                     enable_reminders INTEGER NOT NULL DEFAULT 1,
                     audio_source TEXT NOT NULL DEFAULT 'demo',
@@ -94,6 +97,8 @@ class MeetingStore:
                 CREATE TABLE IF NOT EXISTS transcripts (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     timestamp TEXT NOT NULL,
+                    segment_ts TEXT NOT NULL DEFAULT '',
+                    speaker TEXT,
                     text TEXT NOT NULL,
                     language TEXT NOT NULL DEFAULT 'unknown',
                     translated_text TEXT NOT NULL DEFAULT ''
@@ -103,15 +108,27 @@ class MeetingStore:
                     timestamp TEXT NOT NULL,
                     fact TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS decisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    owner TEXT,
+                    rationale TEXT,
+                    quote TEXT
+                );
                 CREATE TABLE IF NOT EXISTS actions (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     timestamp TEXT NOT NULL,
                     task TEXT NOT NULL,
                     owner TEXT,
                     due TEXT,
+                    time TEXT,
                     place TEXT,
                     priority TEXT NOT NULL DEFAULT 'Medium',
-                    quote TEXT
+                    quote TEXT,
+                    agent_status TEXT NOT NULL DEFAULT 'Pending',
+                    agent_output TEXT NOT NULL DEFAULT '',
+                    agent_updated_at TEXT
                 );
                 CREATE TABLE IF NOT EXISTS reminders (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -121,7 +138,9 @@ class MeetingStore:
                 CREATE TABLE IF NOT EXISTS summaries (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     timestamp TEXT NOT NULL,
-                    content TEXT NOT NULL
+                    content TEXT NOT NULL,
+                    key_points_json TEXT NOT NULL DEFAULT '[]',
+                    topics_json TEXT NOT NULL DEFAULT '[]'
                 );
                 CREATE TABLE IF NOT EXISTS pending_inputs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -149,6 +168,34 @@ class MeetingStore:
                 conn.execute(
                     "ALTER TABLE transcripts ADD COLUMN translated_text TEXT NOT NULL DEFAULT ''"
                 )
+            if "segment_ts" not in cols:
+                conn.execute(
+                    "ALTER TABLE transcripts ADD COLUMN segment_ts TEXT NOT NULL DEFAULT ''"
+                )
+            if "speaker" not in cols:
+                conn.execute("ALTER TABLE transcripts ADD COLUMN speaker TEXT")
+
+            pref_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(user_preferences)").fetchall()
+            }
+            if "enable_decisions" not in pref_cols:
+                conn.execute(
+                    "ALTER TABLE user_preferences ADD COLUMN enable_decisions INTEGER NOT NULL DEFAULT 1"
+                )
+
+            sum_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(summaries)").fetchall()
+            }
+            if "key_points_json" not in sum_cols:
+                conn.execute(
+                    "ALTER TABLE summaries ADD COLUMN key_points_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "topics_json" not in sum_cols:
+                conn.execute(
+                    "ALTER TABLE summaries ADD COLUMN topics_json TEXT NOT NULL DEFAULT '[]'"
+                )
 
             action_info = conn.execute("PRAGMA table_info(actions)").fetchall()
             action_cols = {row["name"]: row for row in action_info}
@@ -161,6 +208,7 @@ class MeetingStore:
                         task TEXT NOT NULL,
                         owner TEXT,
                         due TEXT,
+                        time TEXT,
                         place TEXT,
                         priority TEXT NOT NULL DEFAULT 'Medium',
                         quote TEXT
@@ -172,9 +220,17 @@ class MeetingStore:
                     """
                 )
             else:
-                for col_name in ("due", "place", "quote"):
+                for col_name, col_def in (
+                    ("due", "TEXT"),
+                    ("time", "TEXT"),
+                    ("place", "TEXT"),
+                    ("quote", "TEXT"),
+                    ("agent_status", "TEXT NOT NULL DEFAULT 'Pending'"),
+                    ("agent_output", "TEXT NOT NULL DEFAULT ''"),
+                    ("agent_updated_at", "TEXT"),
+                ):
                     if col_name not in action_cols:
-                        conn.execute(f"ALTER TABLE actions ADD COLUMN {col_name} TEXT")
+                        conn.execute(f"ALTER TABLE actions ADD COLUMN {col_name} {col_def}")
 
     @staticmethod
     def _now() -> str:
@@ -257,6 +313,7 @@ class MeetingStore:
             "target_language": row["target_language"],
             "enable_summary": bool(row["enable_summary"]),
             "enable_facts": bool(row["enable_facts"]),
+            "enable_decisions": bool(row["enable_decisions"]) if "enable_decisions" in row.keys() else True,
             "enable_actions": bool(row["enable_actions"]),
             "enable_reminders": bool(row["enable_reminders"]),
             "audio_source": row["audio_source"],
@@ -269,15 +326,16 @@ class MeetingStore:
                 """
                 INSERT INTO user_preferences (
                     user_id, enable_transcript, enable_translation, target_language,
-                    enable_summary, enable_facts, enable_actions, enable_reminders,
-                    audio_source, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    enable_summary, enable_facts, enable_decisions, enable_actions,
+                    enable_reminders, audio_source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     enable_transcript = excluded.enable_transcript,
                     enable_translation = excluded.enable_translation,
                     target_language = excluded.target_language,
                     enable_summary = excluded.enable_summary,
                     enable_facts = excluded.enable_facts,
+                    enable_decisions = excluded.enable_decisions,
                     enable_actions = excluded.enable_actions,
                     enable_reminders = excluded.enable_reminders,
                     audio_source = excluded.audio_source,
@@ -290,6 +348,7 @@ class MeetingStore:
                     str(merged["target_language"]),
                     int(bool(merged["enable_summary"])),
                     int(bool(merged["enable_facts"])),
+                    int(bool(merged["enable_decisions"])),
                     int(bool(merged["enable_actions"])),
                     int(bool(merged["enable_reminders"])),
                     str(merged["audio_source"]),
@@ -300,18 +359,25 @@ class MeetingStore:
     # --- Meeting Artifacts ---
 
     def add_transcript(
-        self, text: str, language: str = "unknown", translated_text: str = ""
+        self,
+        text: str,
+        language: str = "unknown",
+        translated_text: str = "",
+        segment_ts: str = "",
+        speaker: Optional[str] = None,
     ) -> None:
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO transcripts (timestamp, text, language, translated_text) VALUES (?, ?, ?, ?)",
-                (self._now(), text, language or "unknown", translated_text or ""),
+                "INSERT INTO transcripts (timestamp, segment_ts, speaker, text, language, translated_text) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (self._now(), segment_ts or "", speaker, text, language or "unknown", translated_text or ""),
             )
 
     def get_transcripts(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT timestamp, text, language, translated_text FROM transcripts ORDER BY id DESC LIMIT ?",
+                "SELECT timestamp, segment_ts, speaker, text, language, translated_text "
+                "FROM transcripts ORDER BY id DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         return [dict(r) for r in reversed(rows)]
@@ -327,6 +393,38 @@ class MeetingStore:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT timestamp, fact FROM facts ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_decision(self, item: dict[str, Optional[str]]) -> bool:
+        decision = (item.get("decision") or "").strip()
+        if not decision:
+            return False
+        owner = item.get("owner")
+        with self._connect() as conn:
+            dup = conn.execute(
+                """
+                SELECT 1 FROM decisions
+                WHERE lower(trim(decision)) = lower(?)
+                  AND lower(coalesce(owner, '')) = lower(coalesce(?, ''))
+                LIMIT 1
+                """,
+                (decision, owner),
+            ).fetchone()
+            if dup:
+                return False
+            conn.execute(
+                "INSERT INTO decisions (timestamp, decision, owner, rationale, quote) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (self._now(), decision, owner, item.get("rationale"), item.get("quote")),
+            )
+            return True
+
+    def get_decisions(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT timestamp, decision, owner, rationale, quote FROM decisions ORDER BY id DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -352,13 +450,14 @@ class MeetingStore:
             if dup:
                 return False
             conn.execute(
-                "INSERT INTO actions (timestamp, task, owner, due, place, priority, quote) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO actions (timestamp, task, owner, due, time, place, priority, quote) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     self._now(),
                     task,
                     owner,
                     due,
+                    action.get("time"),
                     action.get("place"),
                     action.get("priority") or "Medium",
                     action.get("quote"),
@@ -369,9 +468,20 @@ class MeetingStore:
     def get_actions(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT task, owner, due, place, priority, quote, timestamp FROM actions ORDER BY id DESC"
+                "SELECT id, task, owner, due, time, place, priority, quote, timestamp, "
+                "coalesce(agent_status, 'Pending') AS agent_status, "
+                "coalesce(agent_output, '') AS agent_output, "
+                "agent_updated_at "
+                "FROM actions ORDER BY id DESC"
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def save_action_execution(self, action_id: int, status: str, output_json: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE actions SET agent_status = ?, agent_output = ?, agent_updated_at = ? WHERE id = ?",
+                (status, output_json, self._now(), action_id),
+            )
 
     def add_reminder(self, reminder: str) -> None:
         with self._connect() as conn:
@@ -388,11 +498,21 @@ class MeetingStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def save_summary(self, content: str) -> None:
+    def save_summary(
+        self,
+        content: str,
+        key_points: Optional[list[str]] = None,
+        topics: Optional[list[str]] = None,
+    ) -> None:
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO summaries (timestamp, content) VALUES (?, ?)",
-                (self._now(), content),
+                "INSERT INTO summaries (timestamp, content, key_points_json, topics_json) VALUES (?, ?, ?, ?)",
+                (
+                    self._now(),
+                    content,
+                    json.dumps(key_points or []),
+                    json.dumps(topics or []),
+                ),
             )
 
     def get_latest_summary(self) -> str:
@@ -401,6 +521,28 @@ class MeetingStore:
                 "SELECT content FROM summaries ORDER BY id DESC LIMIT 1"
             ).fetchone()
         return row["content"] if row else ""
+
+    def get_latest_structured_summary(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT content, key_points_json, topics_json, timestamp FROM summaries ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        if not row:
+            return {"overview": "", "key_points": [], "topics": [], "timestamp": ""}
+        try:
+            kp = json.loads(row["key_points_json"] or "[]")
+        except json.JSONDecodeError:
+            kp = []
+        try:
+            tp = json.loads(row["topics_json"] or "[]")
+        except json.JSONDecodeError:
+            tp = []
+        return {
+            "overview": row["content"] or "",
+            "key_points": kp if isinstance(kp, list) else [],
+            "topics": tp if isinstance(tp, list) else [],
+            "timestamp": row["timestamp"],
+        }
 
     def enqueue_input(self, text: str) -> None:
         cleaned = text.strip()
@@ -457,6 +599,7 @@ class MeetingStore:
                 """
                 DELETE FROM transcripts;
                 DELETE FROM facts;
+                DELETE FROM decisions;
                 DELETE FROM actions;
                 DELETE FROM reminders;
                 DELETE FROM summaries;
@@ -469,7 +612,7 @@ class MeetingStore:
     def get_counts(self) -> dict[str, int]:
         with self._connect() as conn:
             counts = {}
-            for table in ("transcripts", "facts", "actions", "reminders"):
+            for table in ("transcripts", "facts", "decisions", "actions", "reminders"):
                 row = conn.execute(f"SELECT COUNT(*) AS cnt FROM {table}").fetchone()
                 counts[table] = int(row["cnt"]) if row else 0
             counts["pending"] = self.pending_count()
@@ -489,6 +632,19 @@ class MeetingStore:
             if facts:
                 for item in facts:
                     lines.append(f"- {item['fact']}")
+            else:
+                lines.append("- None")
+            lines.append("")
+
+        if active_prefs.get("enable_decisions", True):
+            decisions = list(reversed(self.get_decisions(limit=200)))
+            lines.append("## Decisions")
+            if decisions:
+                for d in decisions:
+                    owner = d.get("owner") or "Unstated"
+                    lines.append(f"- **{d['decision']}** (Owner: {owner})")
+                    if d.get("quote"):
+                        lines.append(f"  - *Quote:* \"{d['quote']}\"")
             else:
                 lines.append("- None")
             lines.append("")

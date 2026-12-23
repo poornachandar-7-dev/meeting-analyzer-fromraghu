@@ -11,9 +11,10 @@ from dotenv import load_dotenv
 
 from backend.agents.actions import extract_actions
 from backend.agents.capture import capture_chunk
+from backend.agents.decisions import extract_decisions
 from backend.agents.facts import extract_facts
 from backend.agents.reminders import extract_reminders
-from backend.agents.summary import update_summary
+from backend.agents.summary import generate_structured_summary
 from backend.agents.transcribe import (
     parse_simulated_chunk,
     transcribe_audio_file,
@@ -57,9 +58,17 @@ def _process_segment(
     prefs: dict[str, Any],
     store: MeetingStore,
     llm: LLMClient,
+    segment_ts: str = "",
+    speaker: str | None = None,
 ) -> None:
     if prefs.get("enable_transcript", True):
-        store.add_transcript(text, language=language, translated_text=translated_text)
+        store.add_transcript(
+            text,
+            language=language,
+            translated_text=translated_text,
+            segment_ts=segment_ts,
+            speaker=speaker,
+        )
         logger.info("[transcript:%s] %s", language, text)
         if translated_text:
             logger.info("[translated->%s] %s", prefs.get("target_language", "English"), translated_text)
@@ -68,6 +77,7 @@ def _process_segment(
         name
         for name, key in (
             ("facts", "enable_facts"),
+            ("decisions", "enable_decisions"),
             ("actions", "enable_actions"),
             ("reminders", "enable_reminders"),
             ("summary", "enable_summary"),
@@ -86,11 +96,11 @@ def _process_segment(
         return
 
     analysis_text = translated_text or text
-    counts = {"facts": 0, "actions": 0, "reminders": 0, "summary": 0}
+    counts = {"facts": 0, "decisions": 0, "actions": 0, "reminders": 0, "summary": 0}
+    meeting_date = os.getenv("MEETING_DATE") or date.today().isoformat()
 
     if prefs.get("enable_facts", True):
         try:
-            meeting_date = os.getenv("MEETING_DATE") or date.today().isoformat()
             facts = extract_facts(analysis_text, llm, meeting_date=meeting_date)
             for fact in facts:
                 store.add_fact(fact)
@@ -98,9 +108,19 @@ def _process_segment(
         except Exception as exc:
             _record_error(store, "facts", str(exc))
 
+    if prefs.get("enable_decisions", True):
+        try:
+            decisions = extract_decisions(analysis_text, llm, meeting_date=meeting_date)
+            inserted_d = 0
+            for dec in decisions:
+                if store.add_decision(dec):
+                    inserted_d += 1
+            counts["decisions"] = inserted_d
+        except Exception as exc:
+            _record_error(store, "decisions", str(exc))
+
     if prefs.get("enable_actions", True):
         try:
-            meeting_date = os.getenv("MEETING_DATE") or date.today().isoformat()
             actions = extract_actions(analysis_text, llm, meeting_date=meeting_date)
             inserted = 0
             for action in actions:
@@ -122,17 +142,22 @@ def _process_segment(
     if prefs.get("enable_summary", True):
         try:
             previous_summary = store.get_latest_summary()
-            new_summary = update_summary(previous_summary, analysis_text, llm)
-            if new_summary:
-                store.save_summary(new_summary)
+            structured = generate_structured_summary(previous_summary, analysis_text, llm)
+            if structured.overview:
+                store.save_summary(
+                    structured.overview,
+                    key_points=structured.key_points,
+                    topics=structured.topics,
+                )
                 counts["summary"] = 1
         except Exception as exc:
             _record_error(store, "summary", str(exc))
 
     logger.info(
-        "[agents:%s] +%d facts, +%d actions, +%d reminders, summary=%s",
+        "[agents:%s] +%d facts, +%d decisions, +%d actions, +%d reminders, summary=%s",
         ",".join(enabled_agents),
         counts["facts"],
+        counts["decisions"],
         counts["actions"],
         counts["reminders"],
         "updated" if counts["summary"] else "skipped",
@@ -147,7 +172,7 @@ def process_batch_segments(
 ) -> dict[str, int]:
     """Store all transcribed segments and run enabled AI agents once on the combined text."""
     if not segments:
-        return {"transcripts": 0, "facts": 0, "actions": 0, "reminders": 0, "summary": 0}
+        return {"transcripts": 0, "facts": 0, "decisions": 0, "actions": 0, "reminders": 0, "summary": 0}
 
     if prefs.get("enable_transcript", True):
         for seg in segments:
@@ -155,6 +180,8 @@ def process_batch_segments(
                 seg["text"],
                 language=seg.get("language", "unknown"),
                 translated_text=seg.get("translated_text", ""),
+                segment_ts=seg.get("timestamp", ""),
+                speaker=seg.get("speaker") or None,
             )
 
     combined_text = "\n".join(
@@ -163,9 +190,8 @@ def process_batch_segments(
         if seg.get("text", "").strip()
     )
     if not combined_text:
-        return {"transcripts": len(segments), "facts": 0, "actions": 0, "reminders": 0, "summary": 0}
+        return store.get_counts()
 
-    # Run enabled agents once over the full uploaded transcript so UI finishes in seconds.
     batch_prefs = {**prefs, "enable_transcript": False}
     _process_segment(combined_text, "multi", "", batch_prefs, store, llm)
     return store.get_counts()
@@ -241,6 +267,8 @@ def run_live_loop(
                                 prefs,
                                 store,
                                 llm,
+                                segment_ts=seg.get("timestamp", ""),
+                                speaker=seg.get("speaker") or None,
                             )
                     except Exception as exc:
                         _record_error(store, "transcribe", f"Failed to process {audio_path.name}: {exc}")
@@ -294,11 +322,22 @@ def run_live_loop(
                 text = result["text"]
                 language = result["language"]
                 translated_text = result["translated_text"]
+                segment_ts = result.get("timestamp", "")
+                speaker = result.get("speaker") or None
                 if run_once and not text:
                     break
 
             if text:
-                _process_segment(text, language, translated_text, prefs, store, llm)
+                _process_segment(
+                    text,
+                    language,
+                    translated_text,
+                    prefs,
+                    store,
+                    llm,
+                    segment_ts=locals().get("segment_ts", ""),
+                    speaker=locals().get("speaker"),
+                )
                 if run_once and source == "demo" and demo_idx >= len(demo_chunks) and store.pending_count() == 0:
                     break
 

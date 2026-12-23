@@ -3,6 +3,7 @@
 from collections import Counter
 from datetime import datetime
 import html
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,11 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
+from backend.agents.actions import extract_actions
+from backend.agents.decisions import extract_decisions
+from backend.agents.executor import execute_action_item
+from backend.agents.facts import extract_facts
+from backend.agents.summary import generate_structured_summary
 from backend.agents.transcribe import (
     parse_simulated_chunk,
     transcribe_audio_file,
@@ -20,7 +26,7 @@ from backend.agents.transcribe import (
 from backend.core.llm import LLMClient
 from backend.core.store import MeetingStore
 from backend.main import _process_segment, _record_error
-from frontend.components.action_table import normalize_priority, render_actions
+from frontend.components.action_table import normalize_priority, render_action_card, render_actions
 from frontend.components.effects import inject_motion_effects, render_smooth_loader
 from frontend.components.transcript_view import parse_speaker, render_transcript
 
@@ -190,6 +196,7 @@ def _render_preferences_screen(user: dict[str, Any]) -> None:
             with c2:
                 enable_summary = st.checkbox("Rolling Summary", value=bool(current.get("enable_summary", True)))
                 enable_facts = st.checkbox("Main Points / Key Facts", value=bool(current.get("enable_facts", True)))
+                enable_decisions = st.checkbox("Decisions", value=bool(current.get("enable_decisions", True)))
                 enable_actions = st.checkbox("Action Items", value=bool(current.get("enable_actions", True)))
                 enable_reminders = st.checkbox("Reminders / Deadlines", value=bool(current.get("enable_reminders", True)))
 
@@ -203,6 +210,7 @@ def _render_preferences_screen(user: dict[str, Any]) -> None:
                         "target_language": target_language,
                         "enable_summary": enable_summary,
                         "enable_facts": enable_facts,
+                        "enable_decisions": enable_decisions,
                         "enable_actions": enable_actions,
                         "enable_reminders": enable_reminders,
                     },
@@ -212,7 +220,13 @@ def _render_preferences_screen(user: dict[str, Any]) -> None:
 
 
 def _render_sidebar(user: dict[str, Any]) -> str:
-    if "nav_page" not in st.session_state:
+    nav_items = [
+        ("Dashboard", "△  Dashboard"),
+        ("New Analysis", "+  New Analysis"),
+        ("Action Items", "☑  Action Items"),
+    ]
+    valid_pages = {k for k, _ in nav_items}
+    if st.session_state.get("nav_page") not in valid_pages:
         st.session_state["nav_page"] = "Dashboard"
     active = st.session_state["nav_page"]
 
@@ -227,13 +241,6 @@ def _render_sidebar(user: dict[str, Any]) -> str:
             unsafe_allow_html=True,
         )
 
-        nav_items = [
-            ("Dashboard", "△  Dashboard"),
-            ("New Analysis", "+  New Analysis"),
-            ("My Meetings", "▤  My Meetings"),
-            ("Action Items", "☑  Action Items"),
-            ("Evaluation", "◉  Evaluation"),
-        ]
         for key, label in nav_items:
             btn_type = "primary" if active == key else "secondary"
             if st.button(label, key=f"nav_{key}", width="stretch", type=btn_type):
@@ -389,6 +396,113 @@ def _render_speaker_and_priority_charts(
             st.info("Priority breakdown appears once action items are extracted.")
 
 
+def _transcript_context_text(limit: int = 40) -> str:
+    rows = store.get_transcripts(limit=limit)
+    return "\n".join(
+        (row.get("translated_text") or row.get("text") or "").strip()
+        for row in rows
+        if (row.get("text") or "").strip()
+    )
+
+
+def _run_agent_on_action(item: dict[str, Any]) -> bool:
+    action_id = item.get("id")
+    if action_id is None:
+        return False
+    ctx = _transcript_context_text()
+    try:
+        result = execute_action_item(item, transcript_context=ctx, llm=llm_status)
+        store.save_action_execution(int(action_id), "Completed", json.dumps(result.model_dump()))
+        return True
+    except Exception as exc:
+        _record_error(store, "executor", str(exc))
+        st.error(f"AI agent execution failed: {exc}")
+        return False
+
+
+def _run_agents_on_pending(actions_list: list[dict[str, Any]]) -> int:
+    completed = 0
+    for item in actions_list:
+        if str(item.get("agent_status") or "Pending").lower() != "completed":
+            if _run_agent_on_action(item):
+                completed += 1
+    return completed
+
+
+def _render_structured_summary(struct_sum: dict[str, Any]) -> None:
+    overview = str(struct_sum.get("overview", "") or "").strip()
+    key_points = [str(x).strip() for x in struct_sum.get("key_points", []) if str(x).strip()]
+    topics = [str(x).strip() for x in struct_sum.get("topics", []) if str(x).strip()]
+    if not overview:
+        st.info("Waiting for meeting content...")
+        return
+    topics_html = ""
+    if topics:
+        pills = "".join(
+            f'<span class="ma-lang-pill" style="margin-right:0.35rem;">{html.escape(tp, quote=True)}</span>'
+            for tp in topics[:8]
+        )
+        topics_html = f'<div style="margin-top:0.5rem;">{pills}</div>'
+    kp_html = ""
+    if key_points:
+        items = "".join(
+            f'<li style="margin:0.2rem 0;">{html.escape(kp, quote=True)}</li>'
+            for kp in key_points[:6]
+        )
+        kp_html = f'<ul style="margin:0.5rem 0 0 1.1rem;padding:0;color:#334155;font-size:0.88rem;">{items}</ul>'
+    st.markdown(
+        f'<div class="ma-summary-card">{html.escape(overview, quote=True)}{kp_html}{topics_html}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def _render_decisions(decisions: list[dict[str, Any]]) -> None:
+    if not decisions:
+        st.info("No decisions recorded yet.")
+        return
+    cards: list[str] = ['<div class="ma-action-list">']
+    for item in decisions:
+        dec = str(item.get("decision", "") or "").strip()
+        owner = str(item.get("owner") or "").strip() or "Unstated"
+        rationale = str(item.get("rationale") or "").strip()
+        quote = str(item.get("quote") or "").strip()
+        raw_ts = str(item.get("timestamp", "")).replace(" UTC", "")
+        short_ts = raw_ts.split(" ")[-1] if " " in raw_ts else raw_ts
+        initials = "".join(part[0].upper() for part in owner.split()[:2])[:2] or "?"
+
+        rat_html = (
+            f'<div style="font-size:0.84rem;color:#475569;margin-top:0.3rem;">'
+            f'{html.escape(rationale, quote=True)}</div>'
+            if rationale
+            else ""
+        )
+        quote_html = (
+            f'<div class="ma-tr-box" style="margin-top:0.4rem;">'
+            f'<span class="ma-tr-label">QUOTE</span>'
+            f'<span>&ldquo;{html.escape(quote, quote=True)}&rdquo;</span>'
+            f'</div>'
+            if quote
+            else ""
+        )
+        cards.append(
+            f'<div class="ma-action-card" style="--card-accent:#047857;">'
+            f'<div class="ma-action-top">'
+            f'<span class="ma-prio-pill" style="color:#047857;background:#ECFDF5;border-color:#A7F3D0;">DECISION</span>'
+            f'<span class="ma-owner-chip">'
+            f'<span class="ma-owner-dot">{html.escape(initials, quote=True)}</span>'
+            f'{html.escape(owner, quote=True)}'
+            f'</span>'
+            f'<span class="ma-ts">{html.escape(short_ts, quote=True)}</span>'
+            f'</div>'
+            f'<div class="ma-action-task">{html.escape(dec, quote=True)}</div>'
+            f'{rat_html}'
+            f'{quote_html}'
+            f'</div>'
+        )
+    cards.append("</div>")
+    st.markdown("".join(cards), unsafe_allow_html=True)
+
+
 def _render_dashboard_page(user: dict[str, Any], prefs: dict[str, Any]) -> None:
     render_smooth_loader()
     st.markdown(
@@ -406,15 +520,15 @@ def _render_dashboard_page(user: dict[str, Any], prefs: dict[str, Any]) -> None:
         _render_llm_alerts("dash")
         counts = store.get_counts()
         actions = store.get_actions()
-        facts = store.get_facts(limit=100)
+        decisions = store.get_decisions(limit=50)
         reminders = store.get_reminders(limit=100)
 
         st.markdown(
             f'<div class="mm-stat-grid">'
             f'<div class="mm-stat-bezel"><div class="mm-stat-core"><div class="mm-stat-label">Captions</div><div class="mm-stat-val">{counts["transcripts"]}</div></div></div>'
             f'<div class="mm-stat-bezel"><div class="mm-stat-core"><div class="mm-stat-label">Action Items</div><div class="mm-stat-val">{len(actions)}</div></div></div>'
+            f'<div class="mm-stat-bezel"><div class="mm-stat-core"><div class="mm-stat-label">Decisions</div><div class="mm-stat-val">{len(decisions)}</div></div></div>'
             f'<div class="mm-stat-bezel"><div class="mm-stat-core"><div class="mm-stat-label">Reminders</div><div class="mm-stat-val">{len(reminders)}</div></div></div>'
-            f'<div class="mm-stat-bezel"><div class="mm-stat-core"><div class="mm-stat-label">Facts &amp; Dates</div><div class="mm-stat-val">{len(facts)}</div></div></div>'
             f'</div>',
             unsafe_allow_html=True,
         )
@@ -437,16 +551,36 @@ def _render_dashboard_page(user: dict[str, Any], prefs: dict[str, Any]) -> None:
             st.session_state["nav_page"] = "New Analysis"
             st.rerun()
 
-        # Keep Action Items immediately visible on Dashboard without scrolling down into deep sections
-        if actions:
+        # Keep Action Items and Decisions immediately visible on Dashboard without scrolling down
+        if actions or decisions:
             st.markdown("<div style='height:0.65rem;'></div>", unsafe_allow_html=True)
-            st.markdown(
-                '<div class="mm-bezel"><div class="mm-card-core">'
-                '<div style="font-size:1.02rem;font-weight:800;color:#1E1B4B;margin-bottom:0.6rem;">Latest Action Items</div>',
-                unsafe_allow_html=True,
-            )
-            render_actions(actions[:3])
-            st.markdown("</div></div>", unsafe_allow_html=True)
+            col_da, col_dd = st.columns(2, gap="large") if (actions and decisions) else (st.container(), None)
+            if actions:
+                pending_dash = [a for a in actions if str(a.get("agent_status") or "Pending").lower() != "completed"]
+                with col_da:
+                    _double_bezel_open()
+                    st.markdown('<div style="font-size:1.02rem;font-weight:800;color:#1E1B4B;margin-bottom:0.6rem;">Latest Action Items</div>', unsafe_allow_html=True)
+                    render_actions(actions[:3])
+                    d1, d2 = st.columns(2)
+                    with d1:
+                        if pending_dash and st.button(f"⚡ Perform Pending ({len(pending_dash)}) with AI", key="dash_exec_all", width="stretch", type="primary"):
+                            with st.spinner("AI agent executing pending action(s)..."):
+                                done_cnt = _run_agents_on_pending(actions[:3])
+                            if done_cnt:
+                                st.success(f"AI agent performed {done_cnt} action(s).")
+                                st.rerun()
+                    with d2:
+                        if st.button("Open Action Items  →", key="dash_open_actions", width="stretch"):
+                            st.session_state["nav_page"] = "Action Items"
+                            st.rerun()
+                    _double_bezel_close()
+            if decisions:
+                target_col = col_dd if col_dd is not None else col_da
+                with target_col:
+                    _double_bezel_open()
+                    st.markdown('<div style="font-size:1.02rem;font-weight:800;color:#1E1B4B;margin-bottom:0.6rem;">Latest Decisions</div>', unsafe_allow_html=True)
+                    _render_decisions(decisions[:3])
+                    _double_bezel_close()
 
     live_overview()
 
@@ -563,7 +697,9 @@ def _render_new_analysis_page(user: dict[str, Any], prefs: dict[str, Any]) -> No
                         # Persist and display transcribed captions immediately on the website before AI extraction finishes.
                         st.session_state["last_audio_segments"] = [
                             {
-                                "timestamp": datetime.now().strftime("%H:%M:%S"),
+                                "timestamp": seg.get("timestamp") or datetime.now().strftime("%H:%M:%S"),
+                                "segment_ts": seg.get("timestamp", ""),
+                                "speaker": seg.get("speaker", ""),
                                 "text": seg["text"],
                                 "language": seg.get("language", "unknown"),
                                 "translated_text": seg.get("translated_text", ""),
@@ -576,6 +712,8 @@ def _render_new_analysis_page(user: dict[str, Any], prefs: dict[str, Any]) -> No
                                     seg["text"],
                                     language=seg.get("language", "unknown"),
                                     translated_text=seg.get("translated_text", ""),
+                                    segment_ts=seg.get("timestamp", ""),
+                                    speaker=seg.get("speaker") or None,
                                 )
 
                         with live_preview_box.container():
@@ -618,20 +756,80 @@ def _render_new_analysis_page(user: dict[str, Any], prefs: dict[str, Any]) -> No
     # Render live Whisper transcript and extracted insights directly on this page so output shows in the website!
     latest_tr = store.get_transcripts(limit=50) or st.session_state.get("last_audio_segments", [])
     latest_ac = store.get_actions()
-    latest_sum = store.get_latest_summary()
+    latest_dec = store.get_decisions(limit=30)
+    latest_sum = store.get_latest_structured_summary()
     latest_facts = store.get_facts(limit=30)
     latest_rems = store.get_reminders(limit=30)
-    if latest_tr or latest_ac or latest_sum:
+    if latest_tr or latest_ac or latest_dec or latest_sum.get("overview"):
         st.markdown("<div style='height:0.6rem;'></div>", unsafe_allow_html=True)
         _render_llm_alerts("new_analysis")
+
+        # On-demand AI Agent controls for the current transcript
+        ctx_text = _transcript_context_text(limit=80)
+        if ctx_text:
+            st.markdown("**Run Individual AI Agents**")
+            ag1, ag2, ag3, ag4 = st.columns(4)
+            with ag1:
+                if st.button("✦ Summary Agent", key="na_run_summary", width="stretch"):
+                    try:
+                        with st.spinner("Running Summary Agent..."):
+                            s_res = generate_structured_summary(store.get_latest_summary(), ctx_text, llm_status)
+                            if s_res.overview:
+                                store.save_summary(s_res.overview, key_points=s_res.key_points, topics=s_res.topics)
+                        st.rerun()
+                    except Exception as exc:
+                        _record_error(store, "summary", str(exc))
+                        st.error(f"Summary agent failed: {exc}")
+            with ag2:
+                if st.button("✦ Actions Agent", key="na_run_actions", width="stretch"):
+                    try:
+                        with st.spinner("Running Actions & Deadlines Agent..."):
+                            for act in extract_actions(ctx_text, llm_status, meeting_date=os.getenv("MEETING_DATE") or None):
+                                store.add_action(act)
+                        st.rerun()
+                    except Exception as exc:
+                        _record_error(store, "actions", str(exc))
+                        st.error(f"Actions agent failed: {exc}")
+            with ag3:
+                if st.button("✦ Decisions Agent", key="na_run_decisions", width="stretch"):
+                    try:
+                        with st.spinner("Running Decisions Agent..."):
+                            for dec in extract_decisions(ctx_text, llm_status, meeting_date=os.getenv("MEETING_DATE") or None):
+                                store.add_decision(dec)
+                        st.rerun()
+                    except Exception as exc:
+                        _record_error(store, "decisions", str(exc))
+                        st.error(f"Decisions agent failed: {exc}")
+            with ag4:
+                if st.button("✦ Facts & Dates Agent", key="na_run_facts", width="stretch"):
+                    try:
+                        with st.spinner("Running Facts Picker..."):
+                            for fct in extract_facts(ctx_text, llm_status, meeting_date=os.getenv("MEETING_DATE") or None):
+                                store.add_fact(fct)
+                        st.rerun()
+                    except Exception as exc:
+                        _record_error(store, "facts", str(exc))
+                        st.error(f"Facts agent failed: {exc}")
+
         out_l, out_r = st.columns([6, 5], gap="large")
         with out_l:
             st.markdown("**Whisper Transcript Output**")
+            na_tr_mode = (
+                st.segmented_control(
+                    "Transcript view",
+                    options=["Original", "Translated", "Both"],
+                    default="Both",
+                    key="na_transcript_view_mode",
+                    label_visibility="collapsed",
+                )
+                or "Both"
+            )
             with st.container(height=300, border=False):
                 render_transcript(
                     latest_tr,
                     show_translation=bool(prefs.get("enable_translation", True)),
                     target_language=str(prefs.get("target_language", "English")),
+                    view_mode=na_tr_mode,
                 )
             if latest_facts:
                 st.markdown("**Dates, Times, Places & Facts**")
@@ -650,9 +848,20 @@ def _render_new_analysis_page(user: dict[str, Any], prefs: dict[str, Any]) -> No
         with out_r:
             st.markdown("**Extracted Action Items**")
             render_actions(latest_ac)
-            if latest_sum:
+            pending_na = [a for a in latest_ac if str(a.get("agent_status") or "Pending").lower() != "completed"]
+            if pending_na:
+                if st.button(f"⚡ Perform {len(pending_na)} Action(s) with AI Agent", key="na_exec_all", width="stretch", type="primary"):
+                    with st.spinner("AI execution agent running on pending actions..."):
+                        done_cnt = _run_agents_on_pending(latest_ac)
+                    if done_cnt:
+                        st.success(f"AI agent completed {done_cnt} action(s).")
+                        st.rerun()
+            if prefs.get("enable_decisions", True) and latest_dec:
+                st.markdown("**Decisions**")
+                _render_decisions(latest_dec[:8])
+            if latest_sum.get("overview"):
                 st.markdown("**Rolling AI Summary**")
-                st.markdown(f'<div class="ma-summary-card">{html.escape(latest_sum, quote=True)}</div>', unsafe_allow_html=True)
+                _render_structured_summary(latest_sum)
             if latest_rems:
                 st.markdown("**Reminders**")
                 rem_html = "".join(
@@ -660,6 +869,51 @@ def _render_new_analysis_page(user: dict[str, Any], prefs: dict[str, Any]) -> No
                     for item in latest_rems[:8]
                 )
                 st.markdown(f'<div class="ma-list">{rem_html}</div>', unsafe_allow_html=True)
+
+        _render_speaker_and_priority_charts(latest_tr, latest_ac)
+
+        export_dir = Path(os.getenv("EXPORT_DIR", "storage/exports"))
+        report_md = store.build_markdown_report(prefs=prefs)
+        ics_text, ics_count = store.build_ics_calendar()
+
+        e1, e2, e3, e4 = st.columns(4)
+        with e1:
+            if st.button("Export Markdown Report", key="na_export_md", width="stretch", type="primary"):
+                export_dir.mkdir(parents=True, exist_ok=True)
+                latest_file = export_dir / "meeting_report.md"
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                archive_file = export_dir / f"meeting_report_{stamp}.md"
+                latest_file.write_text(report_md, encoding="utf-8")
+                archive_file.write_text(report_md, encoding="utf-8")
+                st.success(f"Saved {latest_file}")
+        with e2:
+            st.download_button(
+                "Download Report (.md)",
+                data=report_md,
+                file_name="meeting_report.md",
+                mime="text/markdown",
+                key="na_dl_md",
+                width="stretch",
+            )
+        with e3:
+            if st.button(f"Export Tasks (.ics) [{ics_count}]", key="na_export_ics", width="stretch"):
+                if ics_count == 0:
+                    st.info("No action items with a due date yet.")
+                else:
+                    export_dir.mkdir(parents=True, exist_ok=True)
+                    ics_file = export_dir / "meeting_tasks.ics"
+                    ics_file.write_text(ics_text, encoding="utf-8", newline="")
+                    st.success(f"Exported {ics_count} task(s) to {ics_file}")
+        with e4:
+            st.download_button(
+                "Download Calendar (.ics)",
+                data=ics_text,
+                file_name="meeting_tasks.ics",
+                mime="text/calendar",
+                disabled=(ics_count == 0),
+                key="na_dl_ics",
+                width="stretch",
+            )
 
     with st.expander("Demo Sample & Database Controls"):
         c1, c2 = st.columns(2)
@@ -697,143 +951,6 @@ def _render_new_analysis_page(user: dict[str, Any], prefs: dict[str, Any]) -> No
                     st.rerun()
 
 
-def _render_meetings_page(user: dict[str, Any], prefs: dict[str, Any]) -> None:
-    render_smooth_loader()
-    st.markdown('<h1 class="mm-page-h1">Meeting History</h1>', unsafe_allow_html=True)
-
-    meeting_title = st.session_state.get("meeting_title", "Product Team Meeting")
-    meeting_type = st.session_state.get("meeting_type", "Team Sync")
-    counts = store.get_counts()
-    status_label = "Analyzed" if counts["transcripts"] > 0 else "Ready"
-    today_label = datetime.now().strftime("%B %d")
-
-    _double_bezel_open()
-    st.markdown(
-        f'<div style="font-size:1.08rem;font-weight:800;color:#1E1B4B;">{html.escape(meeting_title, quote=True)}</div>'
-        f'<div style="font-size:0.88rem;color:#64748B;margin:0.25rem 0 0.8rem 0;">'
-        f'{html.escape(today_label, quote=True)} · {html.escape(meeting_type, quote=True)} · {status_label} '
-        f'({counts["transcripts"]} captions, {counts["actions"]} actions)</div>',
-        unsafe_allow_html=True,
-    )
-    if st.button("View Report", key="mh_view_report"):
-        st.session_state["show_full_report"] = not st.session_state.get("show_full_report", True)
-    _double_bezel_close()
-
-    if st.session_state.get("show_full_report", True):
-        search_q = st.text_input(
-            "Search live transcript",
-            key="transcript_search",
-            placeholder="Filter captions or translations by speaker, language, or keyword...",
-            label_visibility="collapsed",
-        )
-
-        _check_llm_banner()
-
-        @st.fragment(run_every=3)
-        def live_report_view() -> None:
-            _render_llm_alerts("meetings")
-            live_prefs = store.get_preferences(user["id"])
-            all_tr = store.get_transcripts(limit=100)
-            all_ac = store.get_actions()
-            filtered_tr = (
-                [
-                    t
-                    for t in all_tr
-                    if search_q.lower() in t["text"].lower()
-                    or search_q.lower() in (t.get("translated_text") or "").lower()
-                ]
-                if search_q.strip()
-                else all_tr
-            )
-
-            col_l, col_r = st.columns([6, 5], gap="large")
-            with col_l:
-                if live_prefs.get("enable_transcript", True):
-                    st.markdown("**Live Embedded Transcript**")
-                    with st.container(height=360, border=False):
-                        render_transcript(
-                            filtered_tr,
-                            search_query=search_q,
-                            show_translation=bool(live_prefs.get("enable_translation", True)),
-                            target_language=str(live_prefs.get("target_language", "English")),
-                        )
-
-            with col_r:
-                if live_prefs.get("enable_summary", True):
-                    st.markdown("**Rolling AI Summary**")
-                    summary = store.get_latest_summary()
-                    if summary:
-                        st.markdown(f'<div class="ma-summary-card">{html.escape(summary, quote=True)}</div>', unsafe_allow_html=True)
-                    else:
-                        st.info("Waiting for meeting content...")
-
-                if live_prefs.get("enable_facts", True):
-                    facts = store.get_facts(limit=50)
-                    st.markdown("**Main Points, Dates, Times & Places**")
-                    if not facts:
-                        st.info("No facts extracted yet.")
-                    else:
-                        fact_cards = []
-                        for item in facts:
-                            raw_fact = str(item["fact"])
-                            badge = ""
-                            body_text = raw_fact
-                            for prefix, color in (("Date:", "#0369A1"), ("Time:", "#5B4BC4"), ("Place:", "#047857")):
-                                if raw_fact.startswith(prefix):
-                                    badge = f'<span class="ma-lang-pill" style="color:{color};margin-right:0.4rem;">{prefix[:-1].upper()}</span>'
-                                    body_text = raw_fact[len(prefix):].strip()
-                                    break
-                            fact_cards.append(
-                                f'<div class="ma-list-item ma-list-item--fact">{badge}{html.escape(body_text, quote=True)}</div>'
-                            )
-                        st.markdown(f'<div class="ma-list">{"".join(fact_cards)}</div>', unsafe_allow_html=True)
-
-            _render_speaker_and_priority_charts(all_tr, all_ac)
-
-        live_report_view()
-
-        export_dir = Path(os.getenv("EXPORT_DIR", "storage/exports"))
-        report_md = store.build_markdown_report(prefs=prefs)
-        ics_text, ics_count = store.build_ics_calendar()
-
-        e1, e2, e3, e4 = st.columns(4)
-        with e1:
-            if st.button("Export Markdown Report", width="stretch", type="primary"):
-                export_dir.mkdir(parents=True, exist_ok=True)
-                latest_file = export_dir / "meeting_report.md"
-                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                archive_file = export_dir / f"meeting_report_{stamp}.md"
-                latest_file.write_text(report_md, encoding="utf-8")
-                archive_file.write_text(report_md, encoding="utf-8")
-                st.success(f"Saved {latest_file}")
-        with e2:
-            st.download_button(
-                "Download Report (.md)",
-                data=report_md,
-                file_name="meeting_report.md",
-                mime="text/markdown",
-                width="stretch",
-            )
-        with e3:
-            if st.button(f"Export Tasks (.ics) [{ics_count}]", width="stretch"):
-                if ics_count == 0:
-                    st.info("No action items with a due date yet.")
-                else:
-                    export_dir.mkdir(parents=True, exist_ok=True)
-                    ics_file = export_dir / "meeting_tasks.ics"
-                    ics_file.write_text(ics_text, encoding="utf-8", newline="")
-                    st.success(f"Exported {ics_count} task(s) to {ics_file}")
-        with e4:
-            st.download_button(
-                "Download Calendar (.ics)",
-                data=ics_text,
-                file_name="meeting_tasks.ics",
-                mime="text/calendar",
-                disabled=(ics_count == 0),
-                width="stretch",
-            )
-
-
 def _render_actions_page(user: dict[str, Any]) -> None:
     render_smooth_loader()
     st.markdown('<h1 class="mm-page-h1">Action Items</h1>', unsafe_allow_html=True)
@@ -858,40 +975,57 @@ def _render_actions_page(user: dict[str, Any]) -> None:
             if active_prio == "All"
             else [a for a in all_actions if normalize_priority(a.get("priority", "Medium")) == active_prio.lower()]
         )
+        pending_filtered = [a for a in filtered if str(a.get("agent_status") or "Pending").lower() != "completed"]
+
         _double_bezel_open()
-        st.markdown('<div style="font-size:1.08rem;font-weight:800;color:#1E1B4B;margin-bottom:0.7rem;">Pending Tasks</div>', unsafe_allow_html=True)
-        render_actions(filtered, priority_filter=active_prio)
+        head_l, head_r = st.columns([3, 2], vertical_alignment="center")
+        with head_l:
+            st.markdown(
+                f'<div style="font-size:1.08rem;font-weight:800;color:#1E1B4B;">Pending &amp; AI-Executed Tasks '
+                f'<span style="font-size:0.84rem;font-weight:600;color:#64748B;">({len(pending_filtered)} pending / {len(filtered)} total)</span></div>',
+                unsafe_allow_html=True,
+            )
+        with head_r:
+            if pending_filtered and st.button(
+                f"✦ Perform All Pending ({len(pending_filtered)}) with AI",
+                key="act_exec_all",
+                width="stretch",
+                type="primary",
+            ):
+                with st.spinner("AI agents performing pending actions..."):
+                    done_cnt = _run_agents_on_pending(filtered)
+                if done_cnt:
+                    st.success(f"AI agents performed {done_cnt} action(s).")
+                    st.rerun()
+
+        if not filtered:
+            render_actions(filtered, priority_filter=active_prio)
+        else:
+            for idx, item in enumerate(filtered):
+                card_col, btn_col = st.columns([5, 1.4], vertical_alignment="top")
+                with card_col:
+                    render_action_card(item)
+                with btn_col:
+                    is_done = str(item.get("agent_status") or "Pending").lower() == "completed"
+                    btn_label = "↻ Re-run AI Agent" if is_done else "⚡ Perform with AI"
+                    btn_type = "secondary" if is_done else "primary"
+                    item_key = item.get("id", idx)
+                    if st.button(btn_label, key=f"act_exec_{item_key}", width="stretch", type=btn_type):
+                        with st.spinner("AI agent executing action..."):
+                            ok = _run_agent_on_action(item)
+                        if ok:
+                            st.rerun()
         _double_bezel_close()
 
+        decisions = store.get_decisions(limit=50)
+        if decisions:
+            st.markdown("<div style='height:0.65rem;'></div>", unsafe_allow_html=True)
+            _double_bezel_open()
+            st.markdown('<div style="font-size:1.08rem;font-weight:800;color:#1E1B4B;margin-bottom:0.7rem;">Decisions Logged</div>', unsafe_allow_html=True)
+            _render_decisions(decisions)
+            _double_bezel_close()
+
     live_actions_card()
-
-
-def _render_evaluation_page() -> None:
-    render_smooth_loader()
-    st.markdown('<h1 class="mm-page-h1">AI Extraction Evaluation</h1>', unsafe_allow_html=True)
-
-    st.markdown(
-        '<div class="mm-stat-grid mm-stat-grid--3">'
-        '<div class="mm-stat-bezel"><div class="mm-stat-core"><div class="mm-stat-label">Precision</div><div class="mm-stat-val">92%</div></div></div>'
-        '<div class="mm-stat-bezel"><div class="mm-stat-core"><div class="mm-stat-label">Recall</div><div class="mm-stat-val">88%</div></div></div>'
-        '<div class="mm-stat-bezel"><div class="mm-stat-core"><div class="mm-stat-label">F1 Score</div><div class="mm-stat-val">90%</div></div></div>'
-        '</div>'
-        '<p class="mm-page-sub" style="margin-top:0.4rem;">Demo values only. Actual metrics require annotated test data.</p>',
-        unsafe_allow_html=True,
-    )
-
-    _double_bezel_open()
-    ok, status_msg = llm_status.check_connection()
-    st.markdown(
-        f'<div style="font-size:1.02rem;font-weight:800;color:#1E1B4B;margin-bottom:0.35rem;">Runtime Pipeline Diagnostics</div>'
-        f'<div style="font-size:0.88rem;color:#475569;">Provider: <code>{html.escape(llm_status.provider, quote=True)}</code> · Status: {html.escape(status_msg, quote=True)}</div>',
-        unsafe_allow_html=True,
-    )
-    if store.get_llm_errors(limit=1):
-        if st.button("Clear LLM Errors", key="eval_clear_errs"):
-            store.clear_llm_errors()
-            st.success("Cleared LLM error log.")
-    _double_bezel_close()
 
 
 current_user = st.session_state.get("user")
@@ -904,13 +1038,9 @@ else:
     active_page = _render_sidebar(current_user)
     _render_topbar(current_user, user_prefs)
 
-    if active_page == "Dashboard":
-        _render_dashboard_page(current_user, user_prefs)
-    elif active_page == "New Analysis":
+    if active_page == "New Analysis":
         _render_new_analysis_page(current_user, user_prefs)
-    elif active_page == "My Meetings":
-        _render_meetings_page(current_user, user_prefs)
     elif active_page == "Action Items":
         _render_actions_page(current_user)
     else:
-        _render_evaluation_page()
+        _render_dashboard_page(current_user, user_prefs)

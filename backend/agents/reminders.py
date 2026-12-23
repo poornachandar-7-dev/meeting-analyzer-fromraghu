@@ -70,6 +70,7 @@ def build_ics_calendar(
         task = str(item.get("task") or "Meeting Task").strip()
         owner = str(item.get("owner") or "").strip()
         priority = str(item.get("priority") or "Medium").strip()
+        due_time = str(item.get("time") or "").strip()
         place = str(item.get("place") or "").strip()
         quote = str(item.get("quote") or "").strip()
 
@@ -80,6 +81,8 @@ def build_ics_calendar(
         desc_parts = [f"Priority: {priority}"]
         if owner:
             desc_parts.append(f"Owner: {owner}")
+        if due_time:
+            desc_parts.append(f"Time: {due_time}")
         if quote:
             desc_parts.append(f'Quote: "{quote}"')
 

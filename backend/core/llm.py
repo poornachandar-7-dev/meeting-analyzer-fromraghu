@@ -1,11 +1,13 @@
-"""Unified LLM client supporting local Ollama, llama-server/llama-swap, Gemini API, and mock mode."""
+"""Unified LLM client and PydanticAI model factory supporting local llama-server, Ollama, Gemini, and mock."""
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 import json
 import os
 import re
 import time
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlparse
 import requests
 
@@ -15,7 +17,6 @@ _MOCK_TRANSLATIONS = {
     "負荷テスト": "Kenji (Tokyo): Load testing is scheduled for January 9 at 10:00 AM EST with 5,000 concurrent connections. We need a staging DB refresh.",
     "लीगल टीम": "Rohan (Bengaluru): Legal confirmed the new privacy banner must go live by January 13, 48 hours before launch.",
 }
-
 
 _MONTHS = {
     "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
@@ -185,7 +186,6 @@ class LLMClient:
             "max_tokens": int(os.getenv("LLM_MAX_TOKENS", "768")),
         }
         if _is_local_url(self.api_base_url):
-            # Disable unbounded <think> loops on local llama-server thinking models so UI stays fast.
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         resp = self._post_with_retry(
             f"{self.api_base_url.rstrip('/')}/chat/completions",
@@ -241,7 +241,7 @@ class LLMClient:
                 return text
             return "NONE"
 
-        if "action items" in lower_prompt:
+        if "action items" in lower_prompt or "deadlines" in lower_prompt and "quote" in lower_prompt:
             date_match = re.search(r"Meeting date \(ISO\):\s*(\d{4}-\d{2}-\d{2})", prompt)
             ref_date = date_match.group(1) if date_match else date.today().isoformat()
             if not any(k in text.lower() for k in ("i will ", "we will ", "can you", "please ", "fix ", "patch ", "share ", "coordinate", "verify ")):
@@ -284,3 +284,86 @@ class LLMClient:
             prev = ""
         snippet = text[:150] + ("..." if len(text) > 150 else "")
         return f"{prev} {snippet}".strip()
+
+
+def build_pydantic_model(llm_client: Optional[LLMClient] = None) -> tuple[Any, Any]:
+    """Build a PydanticAI OpenAIChatModel + ModelSettings from .env / LLMClient."""
+    from openai import AsyncOpenAI
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    client = llm_client or LLMClient()
+    if client.provider == "ollama":
+        base_url = f"{client.ollama_url.rstrip('/')}/v1"
+        model_name = client.ollama_model
+        api_key = "ollama"
+    elif client.provider == "gemini":
+        base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+        model_name = client.api_model or "gemini-2.5-flash"
+        api_key = client.api_key or ""
+        if not api_key:
+            raise ValueError("LLM_API_KEY (or GEMINI_API_KEY) must be set for Gemini mode.")
+    else:
+        base_url = client.api_base_url
+        model_name = client.api_model
+        if not _is_local_url(base_url) and not client.api_key:
+            raise ValueError("LLM_API_KEY (or GEMINI_API_KEY) must be set for remote API mode.")
+        api_key = client.api_key or "local"
+
+    openai_async = AsyncOpenAI(
+        base_url=base_url.rstrip("/"),
+        api_key=api_key,
+        timeout=client.timeout,
+    )
+    provider = OpenAIProvider(openai_client=openai_async)
+    extra_body: Optional[dict[str, Any]] = (
+        {"chat_template_kwargs": {"enable_thinking": False}}
+        if _is_local_url(base_url)
+        else None
+    )
+    settings = OpenAIChatModelSettings(
+        temperature=0.2,
+        max_tokens=int(os.getenv("LLM_MAX_TOKENS", "768")),
+        timeout=client.timeout,
+        extra_body=extra_body,
+    )
+
+    class _SingleSystemOpenAIChatModel(OpenAIChatModel):
+        """Merge consecutive leading system messages into one for strict Jinja templates."""
+
+        async def _map_messages(self, messages, model_request_parameters, *, model_settings=None):
+            mapped = await super()._map_messages(
+                messages, model_request_parameters, model_settings=model_settings
+            )
+            sys_parts: list[str] = []
+            idx = 0
+            for msg in mapped:
+                if msg.get("role") == "system":
+                    sys_parts.append(str(msg.get("content", "")))
+                    idx += 1
+                else:
+                    break
+            if len(sys_parts) <= 1:
+                return mapped
+            return [
+                {"role": "system", "content": "\n\n".join(p for p in sys_parts if p)},
+                *mapped[idx:],
+            ]
+
+    model = _SingleSystemOpenAIChatModel(model_name, provider=provider, settings=settings)
+    return (model, settings)
+
+
+def run_pydantic_agent(agent: Any, prompt: str) -> Any:
+    """Execute a PydanticAI agent synchronously, safely handling active event loops."""
+    try:
+        asyncio.get_running_loop()
+        in_loop = True
+    except RuntimeError:
+        in_loop = False
+
+    if not in_loop:
+        return agent.run_sync(prompt).output
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(lambda: agent.run_sync(prompt).output).result()

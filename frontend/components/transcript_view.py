@@ -42,6 +42,7 @@ def render_transcript(
     search_query: str = "",
     show_translation: bool = True,
     target_language: str = "English",
+    view_mode: str = "Both",
 ) -> None:
     if not entries:
         msg_title = (
@@ -63,18 +64,29 @@ def render_transcript(
         )
         return
 
+    mode = view_mode if view_mode in {"Original", "Translated", "Both"} else "Both"
     blocks: list[str] = ['<div class="ma-transcript-feed">']
     for item in entries:
+        seg_ts = str(item.get("segment_ts", "") or "").strip()
         raw_ts = str(item.get("timestamp", "")).replace(" UTC", "")
-        short_ts = raw_ts.split(" ")[-1] if " " in raw_ts else raw_ts
+        short_ts = seg_ts or (raw_ts.split(" ")[-1] if " " in raw_ts else raw_ts)
         raw_text = str(item.get("text", "")).strip()
+        explicit_speaker = str(item.get("speaker", "") or "").strip()
         lang = str(item.get("language", "unknown") or "unknown").upper()
         translated = str(item.get("translated_text", "") or "").strip()
 
         match = _SPEAKER_RE.match(raw_text)
         if match:
-            speaker = match.group(1).strip()
+            speaker = explicit_speaker or match.group(1).strip()
             body = match.group(2).strip()
+        elif explicit_speaker:
+            speaker = explicit_speaker
+            body = raw_text
+        else:
+            speaker = ""
+            body = raw_text
+
+        if speaker:
             fg, bg, border = speaker_palette(speaker)
             initials = "".join(
                 re.sub(r"[^A-Za-z0-9]", "", part)[:1].upper()
@@ -86,19 +98,36 @@ def render_transcript(
                 f'{html.escape(speaker, quote=True)}</span>'
             )
         else:
-            body = raw_text
             fg = "#6D5BD0"
             speaker_html = '<span class="ma-speaker ma-speaker-anon">Audio Segment</span>'
 
         lang_badge = f'<span class="ma-lang-pill">{html.escape(lang, quote=True)}</span>'
-        tr_block = ""
-        if show_translation and translated:
-            tr_block = (
-                f'<div class="ma-tr-box">'
-                f'<span class="ma-tr-label">{html.escape(target_language, quote=True)}</span>'
-                f'<span>{_highlight_text(translated, search_query)}</span>'
-                f'</div>'
-            )
+
+        if mode == "Original":
+            body_html = f'<div class="ma-utterance-body">{_highlight_text(body, search_query)}</div>'
+            tr_block = ""
+        elif mode == "Translated":
+            if translated:
+                body_html = (
+                    f'<div class="ma-utterance-body">{_highlight_text(translated, search_query)}</div>'
+                )
+            else:
+                body_html = (
+                    f'<div class="ma-utterance-body">{_highlight_text(body, search_query)}</div>'
+                    f'<div class="ma-tr-box"><span class="ma-tr-label">{html.escape(target_language, quote=True)}</span>'
+                    f'<span>No separate translation stored (verbatim original shown)</span></div>'
+                )
+            tr_block = ""
+        else:
+            body_html = f'<div class="ma-utterance-body">{_highlight_text(body, search_query)}</div>'
+            tr_block = ""
+            if show_translation and translated:
+                tr_block = (
+                    f'<div class="ma-tr-box">'
+                    f'<span class="ma-tr-label">{html.escape(target_language, quote=True)}</span>'
+                    f'<span>{_highlight_text(translated, search_query)}</span>'
+                    f'</div>'
+                )
 
         blocks.append(
             f'<div class="ma-utterance" style="--utt-accent:{fg};">'
@@ -106,7 +135,7 @@ def render_transcript(
             f'<span class="ma-meta-left">{speaker_html}{lang_badge}</span>'
             f'<span class="ma-ts">{html.escape(short_ts, quote=True)}</span>'
             f'</div>'
-            f'<div class="ma-utterance-body">{_highlight_text(body, search_query)}</div>'
+            f'{body_html}'
             f'{tr_block}'
             f'</div>'
         )

@@ -1,14 +1,31 @@
-"""Action-item extraction agent returning strict JSON objects."""
+"""Agent 3: Deadline & Action-item extraction agent (PydanticAI + strict quote check)."""
 
 from datetime import date
 import json
 import re
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
-from backend.core.llm import LLMClient
+from pydantic import BaseModel, Field
+from pydantic_ai import Agent, PromptedOutput
+
+from backend.core.llm import LLMClient, build_pydantic_model, run_pydantic_agent
 
 _NULL_STRINGS = {"", "none", "null", "n/a", "na", "unassigned", "unknown", "not stated"}
 _VALID_PRIORITIES = {"high": "High", "medium": "Medium", "low": "Low"}
+
+
+class DeadlineItem(BaseModel):
+    task: str = Field(description="Concise description of the committed task or deadline.")
+    owner: Optional[str] = Field(default=None, description="Person responsible, or null if not stated.")
+    due: Optional[str] = Field(default=None, description="ISO YYYY-MM-DD due date, or null if not stated.")
+    time: Optional[str] = Field(default=None, description="Explicit time if stated, else null.")
+    place: Optional[str] = Field(default=None, description="Explicit place/location if stated, else null.")
+    priority: Literal["High", "Medium", "Low"] = "Medium"
+    quote: str = Field(description="Exact verbatim text copied from the transcript excerpt.")
+
+
+class DeadlineExtractionResult(BaseModel):
+    items: list[DeadlineItem] = Field(default_factory=list)
 
 
 def _clean_optional_str(val: Any) -> Optional[str]:
@@ -53,37 +70,29 @@ def _match_verbatim_quote(quote_val: Any, transcript_chunk: str) -> Optional[str
     return None
 
 
-def _parse_json_items(raw_response: str) -> list[dict[str, Any]]:
-    text = raw_response.strip()
-    if not text:
-        return []
-    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"\s*```$", "", text).strip()
-
-    parsed: Any = None
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        arr_match = re.search(r"\[.*\]", text, re.DOTALL)
-        obj_match = re.search(r"\{.*\}", text, re.DOTALL)
-        candidate = arr_match.group(0) if arr_match else (obj_match.group(0) if obj_match else "")
-        if not candidate:
-            raise ValueError(f"Bad JSON from LLM in actions agent: {raw_response.strip()[:200]}")
-        try:
-            parsed = json.loads(candidate)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Bad JSON from LLM in actions agent: {raw_response.strip()[:200]}") from exc
-
-    if isinstance(parsed, dict):
-        if "items" in parsed and isinstance(parsed["items"], list):
-            parsed = parsed["items"]
-        elif "actions" in parsed and isinstance(parsed["actions"], list):
-            parsed = parsed["actions"]
-        else:
-            parsed = [parsed]
-    if not isinstance(parsed, list):
-        raise ValueError(f"Expected JSON list of actions from LLM, got {type(parsed).__name__}")
-    return [item for item in parsed if isinstance(item, dict)]
+def _validate_items(
+    raw_items: list[DeadlineItem],
+    transcript_chunk: str,
+) -> list[dict[str, Optional[str]]]:
+    actions: list[dict[str, Optional[str]]] = []
+    for item in raw_items:
+        task = _clean_optional_str(item.task)
+        quote = _match_verbatim_quote(item.quote, transcript_chunk)
+        # Reject any item whose quote is missing or not found in the transcript.
+        if not task or not quote:
+            continue
+        actions.append(
+            {
+                "task": task,
+                "owner": _clean_optional_str(item.owner),
+                "due": _normalize_iso_date(item.due),
+                "time": _clean_optional_str(item.time),
+                "place": _clean_optional_str(item.place),
+                "priority": _normalize_priority(item.priority),
+                "quote": quote,
+            }
+        )
+    return actions
 
 
 def extract_actions(
@@ -91,44 +100,35 @@ def extract_actions(
     llm: LLMClient,
     meeting_date: Optional[str] = None,
 ) -> list[dict[str, Optional[str]]]:
-    """Extract action items as JSON {task, owner, due, place, priority, quote}."""
+    """Extract structured action/deadline items via PydanticAI."""
     if not transcript_chunk.strip():
         return []
 
     ref_date = meeting_date or date.today().isoformat()
-    prompt = (
-        "Extract concrete action items from the meeting transcript excerpt below.\n"
-        f"Meeting date (ISO): {ref_date}\n\n"
-        "Return ONLY valid JSON (either a JSON array `[...]` or `{\"items\": [...]}`; no markdown fences). "
-        "Return `[]` if there are no action items.\n"
-        "Each JSON object MUST have these exact 6 keys:\n"
-        '- "task": concise description of the task (string)\n'
-        '- "owner": person responsible, or null if not stated\n'
-        '- "due": due date resolved relative to the meeting date in strict ISO YYYY-MM-DD format, '
-        "or null if no due date is stated\n"
-        '- "place": physical or virtual place/location if explicitly stated, or null if not stated\n'
-        '- "priority": "High", "Medium", or "Low"\n'
-        '- "quote": exact verbatim text copied from the transcript excerpt\n\n'
-        "Rules: Use null for anything not stated. Never guess owner, due, or place.\n\n"
-        f"Transcript excerpt:\n{transcript_chunk}"
-    )
 
-    response = llm.generate(prompt, json_mode=True)
-    actions: list[dict[str, Optional[str]]] = []
-    for item in _parse_json_items(response):
-        task = _clean_optional_str(item.get("task"))
-        quote = _match_verbatim_quote(item.get("quote"), transcript_chunk)
-        # Reject any action item whose quote is missing or not copied from the transcript.
-        if not task or not quote:
-            continue
-        actions.append(
-            {
-                "task": task,
-                "owner": _clean_optional_str(item.get("owner")),
-                "due": _normalize_iso_date(item.get("due")),
-                "place": _clean_optional_str(item.get("place")),
-                "priority": _normalize_priority(item.get("priority")),
-                "quote": quote,
-            }
+    if llm.provider == "mock":
+        prompt = (
+            f"Extract action items. Meeting date (ISO): {ref_date}\n\n"
+            f"Transcript excerpt:\n{transcript_chunk}"
         )
-    return actions
+        raw = json.loads(llm.generate(prompt, json_mode=True) or "[]")
+        mock_items = [DeadlineItem(**entry) for entry in raw if isinstance(entry, dict)]
+        return _validate_items(mock_items, transcript_chunk)
+
+    model, settings = build_pydantic_model(llm)
+    agent = Agent(
+        model,
+        output_type=PromptedOutput(DeadlineExtractionResult),
+        model_settings=settings,
+        instructions=(
+            "Extract concrete action items and deadlines from the meeting transcript excerpt. "
+            f"Meeting date (ISO): {ref_date}. "
+            "Resolve 'due' dates relative to the meeting date into strict ISO YYYY-MM-DD format, "
+            "or null if no due date is stated. Use null for owner, due, time, or place if not explicitly stated; "
+            "never guess. 'quote' MUST be copied verbatim from the transcript excerpt. "
+            "Return items=[] if there are no action items."
+        ),
+    )
+    prompt = f"Meeting date (ISO): {ref_date}\n\nTranscript excerpt:\n{transcript_chunk}"
+    result: DeadlineExtractionResult = run_pydantic_agent(agent, prompt)
+    return _validate_items(result.items, transcript_chunk)
